@@ -1,3 +1,5 @@
+
+
 ## 博客简介
 
 基于Golang后端、Vue3前端的前后端分离全栈博客项目。后端技术栈包括Golang、Gin、Gorm、MySQL、Redis等。前端技术栈包括Vue3、TypeScript、Axios、Element Plus等。
@@ -128,8 +130,8 @@ go run main.go
 前端项目运行：
 
 ```shell
-# 进入web目录
-cd ./web
+# 进入front目录
+cd ./front
 
 # 安装依赖
 npm install
