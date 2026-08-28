@@ -78,6 +78,7 @@ services:
       - ./web/anonchan.cc.key:/usr/local/nginx/conf/cert/anonchan.cc.key
       - ${DATA_DIRECTORY}/data/nginx/logs:/var/log/nginx
       - ${DATA_DIRECTORY}/data/sitemap-generator:/sitemap-generator
+      - ./mutiny:/usr/local/mutiny
     environment:
       - TZ=Asia/Shanghai
     ports:

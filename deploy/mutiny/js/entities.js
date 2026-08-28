@@ -1,0 +1,473 @@
+'use strict';
+/* =========================================================================
+ * entities.js : 海盗 / 投掷物 / 道具 / 火焰 / 海鸥 / 海啸
+ * ========================================================================= */
+
+/* ================================ 海盗 ================================ */
+class Pirate {
+  constructor(x, y, team, index) {
+    this.team = team;
+    this.index = index;
+    this.maxHp = 100;
+    this.hp = 100;
+    this.dead = false;
+    this.drowned = false;
+    this.pose = 'idle';
+    this.facing = team === 0 ? 1 : -1;
+    this.seed = Math.random();
+    this.hurtT = 0;
+    this.rollAngle = 0;
+    this.burning = 0;
+    this.stunT = 0;
+    this.frictionTmp = 0;
+    this.launchHold = null;
+    this.acted = false;
+
+    const R = 17;
+    this.r = R;
+    this.body = Phys.circle(x, y, R, {
+      friction: 0.34, frictionStatic: 1.7, frictionAir: 0.008,
+      restitution: 0.02, density: 0.0022, label: 'pirate', sleepThreshold: 30
+    });
+    // 角色独占一个碰撞类别：投掷物在出手保护期内可临时「穿过」角色，
+    // 否则大体积弹体（滚石/木箱/炸药桶）一出膛就会撞到身旁队友，弹道被打乱。
+    this.body.collisionFilter.category = CAT_PIRATE;
+    this.body.gameData = { kind: 'pirate', ref: this };
+    this.vel = { x: 0, y: 0 };
+  }
+  get pos() { return this.body.position; }
+  get alive() { return !this.dead; }
+  get speed() { return Phys.speed(this.body); }
+  get grounded() { return this.body.isSleeping || Phys.grounded(this.body, this.r + 5); }
+
+  damage(amount, sx, sy, kind) {
+    if (this.dead) return 0;
+    amount = Math.max(1, Math.round(amount));
+    this.hp -= amount;
+    this.hurtT = 0.45;
+    FX.float(this.pos.x + rand(-5, 5), this.pos.y - this.r - 26, '-' + amount, '#ff6a5a', 22);
+    FX.blood(this.pos.x, this.pos.y - 4, TEAM[this.team].main);
+    SFX.hurt();
+    if (sx !== undefined) this.facing = this.pos.x - sx > 0 ? -1 : 1;
+    if (this.hp <= 0) { this.hp = 0; this.die(kind || 'hit'); }
+    return amount;
+  }
+  heal(n) {
+    if (this.dead) return;
+    this.hp = Math.min(this.maxHp, this.hp + n);
+    FX.float(this.pos.x, this.pos.y - this.r - 26, '+' + n, '#7ce87c', 22);
+    FX.sparkle(this.pos.x, this.pos.y - 8, '#8ef08e');
+  }
+  stun(t) { this.stunT = Math.max(this.stunT, t); }
+
+  die(kind) {
+    if (this.dead) return;
+    this.dead = true;
+    this.hp = 0;
+    SFX.die();
+    FX.dust(this.pos.x, this.pos.y + this.r, 16);
+    Phys.remove(this.body);
+    if (G) G.onPirateDead(this, kind);
+  }
+  drown() {
+    if (this.dead) return;
+    this.drowned = true;
+    FX.splash(this.pos.x, Math.min(this.pos.y, G.waterY), 1.5);
+    SFX.splash();
+    this.die('drown');
+  }
+
+  fling(dx, dy, power) {
+    const sp = 330 + power * 660;
+    Phys.setVel(this.body, dx * sp, dy * sp);
+    this.pose = 'fly';
+    this.facing = dx > 0 ? 1 : -1;
+    SFX.launch();
+    FX.dust(this.pos.x, this.pos.y + this.r, 10);
+  }
+
+  update(dt) {
+    if (this.dead) return;
+    this.vel = Phys.getVel(this.body);
+    if (this.hurtT > 0) this.hurtT -= dt;
+    if (this.stunT > 0) this.stunT -= dt;
+    // 强制维持初速度若干帧（保证被真正抛飞，不被接触摩擦吃掉）
+    if (this.launchHold && this.launchHold.t > 0) {
+      const lh = this.launchHold;
+      lh.t -= dt;
+      lh.vy += Phys.g() * dt;
+      Phys.setVel(this.body, lh.vx, lh.vy);
+    }
+    // 被击飞/诅咒时临时降低摩擦，让身体能被甩出去
+    if (this.frictionTmp > 0) {
+      this.frictionTmp -= dt;
+      this.body.friction = 0.05; this.body.frictionStatic = 0.12;
+    } else { this.body.friction = 0.34; this.body.frictionStatic = 1.7; }
+    if (this.burning > 0) {
+      this.burning -= dt;
+      if (Math.random() < 0.7) FX.flame(this.pos.x + rand(-7, 7), this.pos.y + rand(-9, 9));
+    }
+    if (Math.abs(this.vel.x) > 40) this.facing = this.vel.x > 0 ? 1 : -1;
+
+    const g = this.grounded;
+    const sp = this.speed;
+    if (this.pose === 'fly') {
+      if (g && sp < 110) { this.pose = 'roll'; this.rollT = 0.42; }
+    } else if (this.pose === 'roll') {
+      this.rollT -= dt;
+      this.rollAngle = Math.sin((1 - this.rollT / 0.42) * Math.PI) * 0.6 * this.facing;
+      if (this.rollT <= 0 && g) { this.pose = 'idle'; this.rollAngle = 0; }
+    } else {
+      this.pose = this.hurtT > 0 ? 'hurt' : (G && G.aiming && G.activePirate === this ? 'aim' : 'idle');
+    }
+
+    if (this.pos.y > G.waterY + 6) { this.drown(); return; }
+    if (this.pos.x < -160 || this.pos.x > G.worldW + 160 || this.pos.y > G.worldH + 260) this.die('void');
+  }
+
+  settled() {
+    if (this.dead) return true;
+    if (this.body.isSleeping) return true;
+    return this.speed < 34 && (this.grounded || this.pose === 'roll');
+  }
+}
+
+/* ============================== 投掷物 ============================== */
+class Shot {
+  constructor(type, x, y, opt = {}) {
+    this.type = type;
+    this.team = opt.team === undefined ? -1 : opt.team;
+    this.owner = opt.owner || null;
+    this.fuse = opt.fuse === undefined ? 3 : opt.fuse;
+    this.dmg = opt.dmg || 30;
+    this.radius = opt.radius || 90;
+    this.force = opt.force || 520;
+    this.big = !!opt.big;
+    this.bounces = 0;
+    this.maxBounces = opt.maxBounces || 0;
+    this.explodeOnImpact = opt.explodeOnImpact !== false;
+    this.armT = 0.22;              // 出手保护（需飞离队友与自身，否则贴脸自爆）
+    this.dead = false;
+    this.exploded = false;
+    this.victim = opt.target || null;
+    this.anchorTargetX = opt.anchorX;
+    this.chute = !!opt.chute;
+    this.chuteT = 0;
+    this.settleT = 0;
+    this.hitCd = 0;
+    this.trail = [];
+    this.trailT = 0;
+    this.steerable = !!opt.chute;
+    this.propW = opt.propW;
+    this.propH = opt.propH;
+    this.rolling = opt.rolling !== false;
+    this.drawScale = opt.drawScale || 1;
+    this.spawnPos = { x, y };        // 出生点：巫毒按「娃娃飞了多远」同步牵引目标
+
+    // 矩形道具（木箱/桶/宝箱）没有 r，默认 8 会让 grounded 的探测深度严重不足，
+    // 导致明明落地了却被判为悬空。按半高作为等效半径。
+    const r = (opt.propH ? opt.propH / 2 : (opt.r || 8));
+    this.r = r;
+    if (type === 'crate' || type === 'barrel' || type === 'chest') {
+      this.body = Phys.rect(x, y, (opt.propW || 34), (opt.propH || 34), {
+        friction: 0.8, frictionStatic: 1.0, frictionAir: 0.008,
+        restitution: opt.restitution !== undefined ? opt.restitution : 0.04,
+        density: opt.density || 0.0016,
+        chamfer: 2, label: 'shot'
+      });
+    } else {
+      this.body = Phys.circle(x, y, r, {
+        friction: opt.friction !== undefined ? opt.friction : 0.3,
+        frictionStatic: 0.5,
+        frictionAir: opt.frictionAir !== undefined ? opt.frictionAir : 0.004,
+        restitution: opt.restitution !== undefined ? opt.restitution : 0.3,
+        density: opt.density || 0.0018,
+        label: 'shot'
+      });
+    }
+    this.body.gameData = { kind: 'shot', ref: this };
+    if (this.armT > 0) this.body.collisionFilter.mask = MASK_NO_PIRATE;   // 出手保护：穿过角色
+    // 兼容两种写法：SPEC 里统一用 gs，也接受 gravityScale
+    const gsc = opt.gravityScale !== undefined ? opt.gravityScale : opt.gs;
+    if (gsc !== undefined) this.body.gravityScale = gsc;
+    if (opt.vx !== undefined || opt.vy !== undefined) Phys.setVel(this.body, opt.vx || 0, opt.vy || 0);
+  }
+  get pos() { return this.body.position; }
+  get speed() { return Phys.speed(this.body); }
+
+  /** 由 game.js 在碰撞事件里调用 */
+  onImpact(otherBody, impactSpeed) {
+    if (this.dead || this.armT > 0) return;
+    if (this.type === 'boulder') {
+      const gd = otherBody.gameData;
+      if (gd && gd.kind === 'pirate' && !gd.ref.dead && this.hitCd <= 0 && this.speed > 90) {
+        this.hitCd = 0.4;
+        const v = Phys.getVel(this.body);
+        gd.ref.damage(this.dmg, this.pos.x, this.pos.y, 'crush');
+        Phys.addVel(gd.ref.body, Math.sign(v.x || 1) * 400, -260);
+        gd.ref.pose = 'fly';
+        gd.ref.stun(0.4);
+        SFX.hit();
+      }
+      return;
+    }
+    if (this.type === 'anchor') { this.detonate(); return; }
+    if (this.type === 'voodoo') { this.detonate(); return; }
+    if (this.type === 'crate' || this.type === 'chest') return;
+    if (this.type === 'barrel') {
+      // 撞击不引爆 —— 炸药桶要由别的炸弹/火焰/连锁爆炸来触发，
+      // 撞到人或摔在地上都只是被推挤，本身不响。
+      // （引爆走 game.js explode() 与 FireZone，那里会 detonate / destroy）
+      return;
+    }
+    if (this.type === 'banana') {
+      this.bounces++;
+      SFX.bounce();
+      if (this.bounces >= 3) this.detonate();
+      return;
+    }
+    if (this.type === 'molotov') { this.detonate(); return; }
+    if (this.explodeOnImpact) this.detonate();
+  }
+
+  detonate() {
+    if (this.exploded || this.dead) return;
+    this.exploded = true;
+    this.dead = true;
+    const x = this.pos.x, y = this.pos.y;
+    switch (this.type) {
+      case 'bomb': case 'bomblet': case 'gullbomb':
+        G.explode(x, y, this.radius, this.dmg, this.force, { big: this.big }); break;
+      case 'cluster':
+        G.explode(x, y, this.radius * 0.55, this.dmg * 0.5, this.force * 0.45, {});
+        G.splitCluster(this); break;
+      case 'banana':
+        G.explode(x, y, this.radius, this.dmg, this.force, { big: true }); break;
+      case 'parachute':
+        G.explode(x, y, this.radius, this.dmg, this.force, {}); break;
+      case 'molotov':
+        G.addFire(x, y + 8, 58, 6.0); SFX.fire(); break;
+      case 'barrel':
+        G.explode(x, y, 150, 58, 860, { big: true }); break;
+      case 'anchor':
+        G.explode(x, y, 104, this.dmg, 460, { shock: true }); break;
+      case 'voodoo':
+        G.applyVoodoo(this); break;
+      case 'crate': case 'chest':
+        G.freezeShot(this); return;
+    }
+  }
+
+  update(dt) {
+    if (this.dead) return;
+    if (this.armT > 0) {
+      this.armT -= dt;
+      if (this.armT <= 0 && this.body.collisionFilter.mask === MASK_NO_PIRATE) {
+        this.body.collisionFilter.mask = 0xFFFFFFFF;   // 保护期结束，恢复与角色的碰撞
+      }
+    }
+    if (this.hitCd > 0) this.hitCd -= dt;
+    if (this.fuse > 0) {
+      this.fuse -= dt;
+      if (this.fuse <= 0) { this.detonate(); return; }
+    }
+    if (this.chute) {
+      this.chuteT += dt;
+      // 降落伞：加大空气阻力，缓降
+      // 延迟开伞：投出后前 CHUTE_DELAY 秒仍是正常弹道，之后伞才逐渐张开。
+      // 若一投出就上大阻力，弹体会瞬间减速（实测 0.2s 内 -629→-173），
+      // 既飞不高也飘不久，玩家根本没时间用鼠标牵引。
+      const open = clamp((this.chuteT - CHUTE_DELAY) / CHUTE_OPEN, 0, 1);
+      const target = lerp(0.004, CHUTE_AIR, open);
+      this.body.frictionAir = lerp(this.body.frictionAir, target, 1 - Math.pow(0.02, dt));
+      const v = Phys.getVel(this.body);
+      Phys.addVel(this.body, G.wind * 30 * dt, 0);
+      // 只有「当前由玩家操控的一方」才能扇风，否则 AI 投的伞会被玩家鼠标带跑偏。
+      const steerableNow = this.steerable && this.team >= 0 && !G.isAITeam(this.team);
+      if (steerableNow && G.fan && G.fan.shot === this && G.fan.dir) {
+        // 扇风：按/点在炸弹哪一侧，风就从哪一侧吹来，把炸弹推向相反方向
+        Phys.addVel(this.body, G.fan.dir * FAN_ACCEL * dt, 0);
+        if (Math.random() < 0.55) FX.wind(this.pos.x - G.fan.dir * 46, this.pos.y + rand(-14, 14), G.fan.dir);
+      }
+      const vv = Phys.getVel(this.body);
+      if (vv.y > CHUTE_MAX_VY) Phys.setVel(this.body, vv.x, CHUTE_MAX_VY);
+      // 水平限速只在开伞后生效。若一开始就按伞的飘移速度限速，
+      // 初速 770 会被瞬间压到 230，伞根本飞不到目标跟前。
+      if (open > 0) {
+        const maxVx = lerp(1200, CHUTE_MAX_VX, open);
+        if (vv.x > maxVx) Phys.setVel(this.body, maxVx, vv.y);
+        if (vv.x < -maxVx) Phys.setVel(this.body, -maxVx, vv.y);
+      }
+    }
+    // 拖尾
+    this.trailT -= dt;
+    if (this.trailT <= 0) {
+      this.trailT = 0.025;
+      this.trail.push({ x: this.pos.x, y: this.pos.y });
+      if (this.trail.length > 14) this.trail.shift();
+      if (this.type === 'molotov') FX.flame(this.pos.x, this.pos.y);
+      if (this.type === 'boulder' && this.speed > 260) FX.dust(this.pos.x, this.pos.y, 1);
+    }
+    // 入水 / 出界
+    if (this.pos.y > G.waterY) {
+      if (this.type === 'voodoo') { FX.splash(this.pos.x, G.waterY, 0.9); SFX.splash(); this.detonate(); return; }
+      FX.splash(this.pos.x, G.waterY, 0.8); SFX.splash();
+      this.dead = true; this.exploded = true; return;
+    }
+    if (this.pos.x < -300 || this.pos.x > G.worldW + 300 || this.pos.y > G.worldH + 300) {
+      // 飞出世界的巫毒娃娃诅咒依旧生效（把娃娃丢下海，敌人也跟着跳）
+      if (this.type === 'voodoo') this.detonate();
+      this.dead = true; this.exploded = true; return;
+    }
+
+    // 木箱/桶/宝箱：停稳后固化
+    if (this.type === 'crate' || this.type === 'barrel' || this.type === 'chest') {
+      // 停稳（着地且慢）就固化；若卡在半空不动，也给个超时兜底，
+      // 否则会永远悬在那里既落不了地也固不了化。
+      if (this.speed < 32) {
+        this.settleT += dt;
+        if (this.grounded() && this.settleT > 0.3) { G.freezeShot(this); return; }
+        if (this.settleT > 2.5) { G.freezeShot(this); return; }
+      } else this.settleT = 0;
+    }
+  }
+  grounded() { return this.body.isSleeping || Phys.grounded(this.body, this.r + 5); }
+  destroy() { this.dead = true; Phys.remove(this.body); }
+}
+
+/* ============================== 固化道具 ============================== */
+class Prop {
+  /** @param cx,cy 刚体中心（与 Matter 一致）；内部另存 pos = 底部中心供渲染使用 */
+  constructor(type, cx, cy, w, h) {
+    this.type = type;
+    this.w = w; this.h = h;
+    this.hp = type === 'crate' ? 48 : (type === 'barrel' ? 26 : 22);
+    this.maxHp = this.hp;
+    this.dead = false;
+    this.opened = false;
+    this.flash = 0;
+    this.body = Phys.staticRect(cx, cy, w, h, { label: 'prop' });
+    // 必须加入物理世界：否则木箱/炸药桶/宝箱只是「看得见摸不着」的图形，
+    // 既挡不住人也站不上去、还叠不起来。
+    Phys.add(this.body);
+    this.body.gameData = { kind: 'prop', ref: this };
+    this.pos = { x: cx, y: cy + h / 2 };      // 渲染按底部中心绘制
+  }
+  damage(n) {
+    if (this.dead) return;
+    this.hp -= n;
+    this.flash = 0.16;
+    if (this.hp <= 0) this.destroy();
+  }
+  destroy() {
+    if (this.dead) return;
+    this.dead = true;
+    Phys.remove(this.body);
+    if (typeof Phys.refreshStatics === 'function') Phys.refreshStatics();
+    FX.dust(this.pos.x, this.pos.y, 14);
+    for (let i = 0; i < 10; i++) {
+      const a = rand(0, TAU);
+      FX.particle(this.pos.x, this.pos.y, Math.cos(a) * rand(60, 300), Math.sin(a) * rand(-300, -60),
+        { life: rand(0.4, 0.9), size: rand(3, 6), color: C.woodMid, grav: 1200 });
+    }
+    SFX.hit();
+  }
+}
+
+/* ============================== 火焰区 ============================== */
+class FireZone {
+  constructor(x, y, r, life) {
+    this.x = x; this.y = y; this.r = r; this.life = life; this.max = life;
+    this.tick = 0; this.dead = false;
+  }
+  update(dt) {
+    this.life -= dt;
+    if (this.life <= 0) { this.dead = true; return; }
+    for (let i = 0; i < 3; i++) FX.flame(this.x + rand(-this.r * 0.75, this.r * 0.75), this.y);
+    if (Math.random() < 0.3) SFX.burn();
+    this.tick -= dt;
+    if (this.tick <= 0) {
+      this.tick = 0.42;
+      for (const p of G.pirates) {
+        if (p.dead) continue;
+        if (dist(p.pos.x, p.pos.y, this.x, this.y - 10) < this.r + p.r) {
+          p.damage(8, this.x, this.y, 'fire');
+          p.burning = 1.3;
+          Phys.addVel(p.body, rand(-110, 110), -rand(80, 180));
+          p.pose = 'fly';
+        }
+      }
+      for (const pr of G.props) {
+        if (!pr.dead && pr.type === 'barrel' && dist(pr.pos.x, pr.pos.y, this.x, this.y) < this.r + 30) pr.damage(100);
+      }
+    }
+  }
+}
+
+/* ============================== 海鸥 ============================== */
+class Seagull {
+  constructor(team, dir) {
+    this.team = team; this.dir = dir;
+    this.x = dir > 0 ? -70 : G.worldW + 70;
+    this.y = rand(110, 190);
+    this.vx = 400 * dir;               // 飞得快些，别让玩家干等
+    this.bombs = 3;
+    this.t = 0; this.dead = false; this.dropCd = 0; this.cryCd = 0.4;
+  }
+  update(dt) {
+    this.t += dt;
+    this.x += this.vx * dt;
+    this.y += Math.sin(this.t * 2) * 12 * dt;
+    // 子弹投完立刻加速离场，避免拖慢回合节奏
+    if (this.bombs <= 0) this.vx = Math.sign(this.vx) * 900;
+    if (this.dropCd > 0) this.dropCd -= dt;
+    this.cryCd -= dt;
+    if (this.cryCd <= 0) { this.cryCd = 2.2; SFX.seagull(); }
+    if ((this.dir > 0 && this.x > G.worldW + 40) || (this.dir < 0 && this.x < -40)) this.dead = true;
+  }
+  dropBomb() {
+    if (this.bombs <= 0 || this.dropCd > 0) return false;
+    this.bombs--; this.dropCd = 0.32;
+    const s = new Shot('gullbomb', this.x, this.y + 12, {
+      r: 7, fuse: 4, dmg: 36, radius: 78, force: 540, team: this.team,
+      restitution: 0.05, vx: this.vx * 0.3, vy: 70
+    });
+    Phys.add(s.body); G.shots.push(s);
+    SFX.throwW();
+    return true;
+  }
+}
+
+/* ============================== 海啸 ============================== */
+class TidalWave {
+  constructor(team) {
+    this.team = team;
+    this.t = 0; this.maxT = 3.4; this.dead = false;
+    this.height = 0; this.hit = false;
+    SFX.wave();
+  }
+  update(dt) {
+    this.t += dt;
+    this.height = Math.min(290, this.height + dt * 300);
+    if (this.t > 0.9 && !this.hit) {
+      this.hit = true;
+      SFX.waveCrash();
+      const th = G.waterY - 270;
+      for (const p of G.pirates) {
+        if (p.dead) continue;
+        if (p.pos.y > th) {
+          p.damage(48, p.pos.x, p.pos.y + 40, 'wave');
+          Phys.addVel(p.body, (p.pos.x < G.worldW / 2 ? -1 : 1) * rand(230, 420), -rand(200, 360));
+          p.pose = 'fly'; p.stun(0.7);
+        } else Phys.addVel(p.body, 0, -70);
+      }
+      for (const pr of G.props) if (!pr.dead && pr.pos.y > th) pr.damage(50);
+      for (let i = 0; i < 80; i++) {
+        FX.particle(rand(0, G.worldW), G.waterY, rand(-140, 140), -rand(120, 460),
+          { life: rand(0.6, 1.5), size: rand(4, 9), color: pick(['#eafaff', '#7fd0ea', '#48a8d8', '#ffffff']), grav: 900 });
+      }
+    }
+    if (this.t > 1.5) this.height = Math.max(0, this.height - dt * 260);
+    if (this.t > this.maxT) this.dead = true;
+  }
+}
