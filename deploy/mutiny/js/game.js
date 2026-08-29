@@ -9,10 +9,13 @@ const G = {
 
   pirates: [], shots: [], props: [], fires: [], birds: [], waves: [], pending: [],
   terrainShapes: [],
-  inventory: [{}, {}],
+  mapId: '', mapName: '',
+  windScale: 1, windBoostTurns: 0,
+  eventResolve: false, lastEventBlock: false, lastEventId: null,
 
   mode: 'sp',                       // sp | local
-  phase: 'menu',                    // menu | turnstart | aim | resolve | gameover
+  pendingMode: 'sp',
+  phase: 'menu',                    // menu | mapselect | turnstart | aim | resolve | gameover
   currentTeam: 0, turnNo: 1,
   activePirate: null, hoverPirate: null,
   selectedWeapon: null, weaponTip: null,
@@ -21,14 +24,15 @@ const G = {
   fan: null,                   // 降落伞扇风：{ dir:+1/-1, shot }
   placing: null,               // 放置模式：{ id, left, total, used }
   downPos: { x: 0, y: 0 },      // mousedown 时的屏幕逻辑坐标（用于区分点击/拖拽）
-  cam: { x: 0, y: 0, shake: 0 },
+  cam: { x: 0, y: 0, shake: 0, hold: 0, follow: null, manual: false, panning: false, radarPan: false, didPan: false, keys: { l: 0, r: 0, u: 0, d: 0 }, homeX: 0, homeY: 0, frameAll: true },
   time: 0, last: 0,
   banner: null, turnTimer: 0, resolveT: 0, settleHold: 0,
-  wind: 0, chestTimer: 16,
+  wind: 0,
   aiPlan: null, aiTimer: 0, aiShowAim: false,
   winner: -1, pendingOver: 0, pendingWinner: -1,
+  overReason: 'wipe',               // wipe = 打光对手 / timeout = 回合用尽按血量判
   paused: true,
-  anchorTargetX: null, voodooTarget: null,
+  anchorTargetX: null, voodooTarget: null, gullTargetY: null,
 
   /* ============================== 初始化 ============================== */
   init() {
@@ -38,6 +42,9 @@ const G = {
     this.canvas.height = this.VH;
     this.ctx.imageSmoothingEnabled = true;
     this.pixelScale = 1;
+    this.cssW = 1600;
+    this.cssH = 900;
+    this.coarse = false;
     this.resize();
     window.addEventListener('resize', () => this.resize());
     this.bindInput();
@@ -63,42 +70,121 @@ const G = {
     const h = Math.max(360, Math.round(this.VH * s * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w; this.canvas.height = h;
+      if (Render.onMapChange) Render.onMapChange();
     }
     this.pixelScale = w / this.VW;
+    this.cssW = r.width;
+    this.cssH = r.height;
+    this.coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
     this.ctx.imageSmoothingEnabled = true;
   },
 
+  /** 窄屏或触屏：武器栏改两行、提示加大。逻辑坐标仍是 1600×900。 */
+  compactHud() {
+    const w = this.cssW || (this.canvas && this.canvas.getBoundingClientRect().width) || 1600;
+    return w < 820 || (this.coarse && w < 1100);
+  },
+
+  /** 竖着塞进 16:9 画布只剩一条带子，栏再大也救不了。 */
+  portraitHud() {
+    const w = this.cssW || 1600, h = this.cssH || 900;
+    return h > w * 1.08;
+  },
+
+  inMatch() {
+    return this.phase !== 'menu' && this.phase !== 'mapselect' && this.phase !== 'gameover';
+  },
+
+  pauseGame() {
+    if (!this.inMatch() || this.paused) return;
+    this.paused = true;
+    this.aiming = false;
+    this.fan = null;
+    UI.showPause();
+  },
+
+  resumeGame() {
+    if (!this.inMatch() || this.phase === 'menu') return;
+    this.paused = false;
+    UI.hidePause();
+  },
+
+  /* Esc：先消放置 / 武器，再暂停；暂停里再按一次是继续，回菜单要点按钮。 */
+  onEscape() {
+    if (this.phase === 'mapselect') { UI.showMenu(); return; }
+    if (this.phase === 'menu' || this.phase === 'gameover') return;
+    if (this.paused) { this.resumeGame(); return; }
+    if (this.placing) { this.cancelPlacing(); return; }
+    if (this.selectedWeapon || this.aiming) {
+      this.selectedWeapon = null;
+      this.aiming = false;
+      return;
+    }
+    this.pauseGame();
+  },
+
   /* ============================== 开局 ============================== */
-  newGame(mode) {
-    SFX.init(); SFX.resume();
-    this.mode = mode;
+  /** 建地形 + 放海盗。选图预览和正式开局共用，避免两套出生逻辑。 */
+  loadWorld(id) {
+    const map = Maps.use(id);
+    this.mapId = map.id;
+    this.mapName = map.name;
+    this.worldW = map.worldW;
+    this.worldH = map.worldH;
+    this.waterY = map.waterY;
+    this.windScale = 1;
+    this.windBoostTurns = 0;
+    this.eventResolve = false;
+    this.lastEventBlock = false;
+    this.lastEventId = null;
+    this.selectedWeapon = null;
+    this.voodooTarget = null;
+    this.anchorTargetX = null;
+    this.gullTargetY = null;
+    this.aiming = false;
+    this.fan = null;
+    this.placing = null;
+    this.banner = null;
+    this.cam.shake = 0;
+    this.cam.x = 0;
+    this.cam.y = 0;
+    this.cam.manual = false;
+    this.cam.panning = false;
+    this.cam.keys = { l: 0, r: 0, u: 0, d: 0 };
+    if (Render.onMapChange) Render.onMapChange();
     Phys.init();
     this.terrainShapes = Terrain.build();
-    Phys.refreshStatics();          // 地形建完再缓存静态体，否则弹道预测查不到地形
+    Phys.refreshStatics();
     this.pirates = []; this.shots = []; this.props = [];
     this.fires = []; this.birds = []; this.waves = []; this.pending = [];
     FX.reset();
-    this.inventory = [Weapons.startAmmo(), Weapons.startAmmo()];
-    // 后手优势补偿：回合制里先行动的一方会先暴露站位，实测同水平对局
-    // 后手方胜率约 2:1。单人模式给玩家（先手）多带一格补给拉平。
-    if (mode === 'sp') {
-      for (const k in this.inventory[0]) {
-        if (this.inventory[0][k] !== Infinity) this.inventory[0][k] += 1;
-      }
-    }
-
     const sp = Terrain.spawns();
     for (let t = 0; t < 2; t++) {
       for (let i = 0; i < sp[t].length; i++) {
         const p = new Pirate(sp[t][i].x, sp[t][i].y, t, i);
+        p.inventory = Maps.ammoFor(t, i);
         this.pirates.push(p);
         Phys.add(p.body);
       }
     }
-    this.turnNo = 1; this.winner = -1;
+  },
+
+  /** 选图界面：整张画布换成这座岛，海盗落在出生台上。 */
+  showPreview(id) {
+    SFX.init(); SFX.resume();
+    this.loadWorld(id || Maps.selectedId);
+    this.phase = 'mapselect';
+    this.paused = false;
+    this.time = 0;
+  },
+
+  newGame(mode) {
+    SFX.init(); SFX.resume();
+    this.mode = mode || this.pendingMode || 'sp';
+    this.loadWorld(Maps.selectedId);
+    this.turnNo = 1; this.winner = -1; this.overReason = 'wipe';
     this.pendingOver = 0; this.pendingWinner = -1;
-    this.time = 0; this.chestTimer = 11;
-    this.selectedWeapon = null; this.voodooTarget = null; this.anchorTargetX = null;
+    this.time = 0;
     this.paused = false;
     this.collisions();
     this.startTurn(0);
@@ -137,6 +223,7 @@ const G = {
     this.turnTimer = 0.75;
     this.selectedWeapon = null;
     this.voodooTarget = null;
+    this.gullTargetY = null;
     this.aiming = false;
     this.fan = null;
     this.placing = null;
@@ -144,7 +231,7 @@ const G = {
     this.activePirate = alive.length ? alive[0] : null;
     this.banner = {
       text: TEAM[team].name + ' 回合',
-      sub: this.isAITeam(team) ? '电脑正在计算弹道…' : '点击海盗并反向拖拽蓄力，或选择武器',
+      sub: this.isAITeam(team) ? '电脑正在计算弹道…' : '点选海盗查看他的道具，反向拖拽蓄力或选用武器',
       color: TEAM[team].band, life: 1.4, max: 1.4
     };
     SFX.turn(team);
@@ -157,7 +244,16 @@ const G = {
         color: C.gold, life: 1.6, max: 1.6
       };
     }
+    if (this.windBoostTurns > 0) {
+      this.windBoostTurns--;
+      if (this.windBoostTurns <= 0) this.windScale = 1;
+    }
     this.aiPlan = null; this.aiPlanPending = false; this.aiTimer = 0; this.aiShowAim = false;
+    this.cam.hold = 0;
+    this.cam.manual = false;
+    this.cam.panning = false;
+    this.cam.radarPan = false;
+    this.refreshHome(team);
     // AI 解算要几百毫秒，留到回合切换动画的后半段再算，避免开场卡一帧
     if (this.isAITeam(team) && alive.length) { this.aiPlanPending = true; this.aiTimer = 1.5; }
   },
@@ -172,25 +268,73 @@ const G = {
     if (this.turnNo >= TURN_LIMIT) {
       const hp0 = this.piratesOf(0).reduce((s, p) => s + Math.max(0, p.hp), 0);
       const hp1 = this.piratesOf(1).reduce((s, p) => s + Math.max(0, p.hp), 0);
-      this.gameOver(hp0 === hp1 ? -1 : (hp0 > hp1 ? 0 : 1));
+      this.gameOver(hp0 === hp1 ? -1 : (hp0 > hp1 ? 0 : 1), { reason: 'timeout', hp0: hp0, hp1: hp1 });
       return;
     }
     this.turnNo++;
-    this.startTurn(1 - this.currentTeam);
+    const next = 1 - this.currentTeam;
+    this.startTurn(next);
+    const ev = MapEvents.try(this);
+    if (ev) {
+      this.banner = { text: ev.title, sub: ev.sub, color: ev.color || C.gold, life: 2.2, max: 2.2 };
+      if (ev.block) {
+        this.eventResolve = true;
+        this.phase = 'resolve';
+        this.resolveT = 0;
+        this.settleHold = 0;
+        this.aiPlan = null;
+        this.aiPlanPending = false;
+        this.aiShowAim = false;
+      }
+    }
   },
 
-  gameOver(winner) {
+  /** 结算结束：世界事件演完就回到本回合瞄准，否则切下一家。 */
+  finishResolve() {
+    if (this.eventResolve) {
+      this.eventResolve = false;
+      this.phase = 'aim';
+      this.refreshHome(this.currentTeam);
+      this.cam.manual = false;
+      this.cam.hold = 0;
+      const alive = this.piratesOf(this.currentTeam).filter(p => !p.dead);
+      this.banner = {
+        text: TEAM[this.currentTeam].name + ' 回合',
+        sub: this.isAITeam(this.currentTeam) ? '电脑正在计算弹道…' : '天气过了，该你出手',
+        color: TEAM[this.currentTeam].band, life: 1.3, max: 1.3
+      };
+      if (this.isAITeam(this.currentTeam) && alive.length) {
+        this.aiPlan = AI.plan(this, this.currentTeam);
+        this.aiTimer = 1.2;
+        this.aiShowAim = false;
+      }
+      return;
+    }
+    this.endTurn();
+  },
+
+  gameOver(winner, info) {
+    this.exitPlacing();               // 结算画面上不该还挂着放置模式的准星
+    this.paused = false;
     this.phase = 'gameover';
     this.winner = winner;
+    this.overReason = (info && info.reason) || 'wipe';
     this.aiming = false;
     if (winner === -1) SFX.lose(); else SFX.win();
-    UI.showGameOver(winner, this.mode);
+    UI.showGameOver(winner, this.mode, info);
   },
 
   beginResolve() {
+    // 兜底：任何绕过 cancelPlacing 直接结算的路径（跳过回合 / 外部调用）都必须
+    // 先退掉放置模式。placing 残留到下一回合的话，下回合第一次点地图会被当成
+    // 「继续放置」，凭空多生成一个道具。exitPlacing 内部不会再调 beginResolve。
+    this.exitPlacing();
     this.phase = 'resolve';
     this.resolveT = 0; this.settleHold = 0;
     this.selectedWeapon = null; this.aiming = false; this.voodooTarget = null; this.fan = null;
+    this.cam.manual = false;
+    this.cam.follow = null;
+    this.cam.hold = 0;
   },
 
   allSettled() {
@@ -211,9 +355,17 @@ const G = {
 
   /* ============================== 更新 ============================== */
   update(dt) {
-    if (this.paused) { this.time += dt; return; }
+    if (this.paused && this.phase !== 'mapselect') return;          // 时间也停：否则继续后风力按新 time 重算，空中的伞会换风向
+    if (this.phase === 'mapselect') {
+      this.time += dt;
+      this.wind = Math.sin(this.time * 0.11) * 0.9 + Math.sin(this.time * 0.37 + 1.2) * 0.35;
+      for (const p of this.pirates) if (!p.dead && (!p.grounded || p.hopping)) Phys.wake(p.body);
+      Phys.step(dt);
+      for (const p of this.pirates) p.update(dt);
+      return;
+    }
     this.time += dt;
-    this.wind = Math.sin(this.time * 0.11) * 0.9 + Math.sin(this.time * 0.37 + 1.2) * 0.35;
+    this.wind = (Math.sin(this.time * 0.11) * 0.9 + Math.sin(this.time * 0.37 + 1.2) * 0.35) * (this.windScale || 1);
     if (this.banner) { this.banner.life -= dt; if (this.banner.life <= 0) this.banner = null; }
 
     if (this.phase === 'turnstart') {
@@ -227,9 +379,9 @@ const G = {
       this.resolveT += dt;
       if (this.allSettled()) {
         this.settleHold += dt;
-        if (this.settleHold > 0.45) this.endTurn();
+        if (this.settleHold > 0.45) this.finishResolve();
       } else this.settleHold = 0;
-      if (this.resolveT > 13) this.endTurn();
+      if (this.resolveT > 13) this.finishResolve();
     }
 
     // AI 行动
@@ -238,7 +390,14 @@ const G = {
         this.aiTimer -= dt;
         if (this.aiTimer < 0.9) this.aiShowAim = true;
         if (this.aiTimer <= 0) { const pl = this.aiPlan; this.aiPlan = null; this.aiShowAim = false; this.executePlan(pl); }
-      } else { this.aiPlan = AI.plan(this, this.currentTeam); this.aiTimer = 1.5; }
+      } else {
+        const pl = AI.plan(this, this.currentTeam);
+        /* plan 只在「某一方全灭」时返回 null，那种局面本来该由 gameOver 收尾。
+         * 不加兜底的话 aiPlan 会一直是 null，下一帧再算一次 —— 每次约 64ms，
+         * 等于把游戏卡死在 AI 回合。这里宁可结束回合，让上层流程去判胜负。 */
+        if (pl) { this.aiPlan = pl; this.aiTimer = 1.5; }
+        else this.endTurn();
+      }
     }
 
     // 胜负延迟结算
@@ -249,7 +408,7 @@ const G = {
 
     // 物理
     // 上一帧未着地的物体禁止休眠，否则会在半空静止卡住回合
-    for (const p of this.pirates) if (!p.dead && !p.grounded) Phys.wake(p.body);
+    for (const p of this.pirates) if (!p.dead && (!p.grounded || p.hopping)) Phys.wake(p.body);
     for (const s of this.shots) if (!s.dead && !s.grounded()) Phys.wake(s.body);
     Phys.step(dt);
 
@@ -298,8 +457,8 @@ const G = {
       const bd = this.birds[i];
       bd.update(dt);
       // AI 操控的海鸥：飞到敌人上方自动投弹（否则白白掠过还拖慢节奏）
-      if (!bd.dead && bd.bombs > 0 && this.isAITeam(bd.team)) {
-        const foes = this.piratesOf(1 - bd.team).filter(p => !p.dead);
+      if (!bd.dead && bd.bombs > 0 && (this.isAITeam(bd.team) || bd.wild)) {
+        const foes = (bd.wild ? this.pirates : this.piratesOf(1 - bd.team)).filter(p => !p.dead);
         const t = foes.reduce((best, f) => {
           const d = Math.abs(f.pos.x - bd.x);
           return (!best || d < best.d) ? { f, d } : best;
@@ -312,13 +471,6 @@ const G = {
     }
     for (let i = this.waves.length - 1; i >= 0; i--) { this.waves[i].update(dt); if (this.waves[i].dead) this.waves.splice(i, 1); }
 
-    // 空投
-    this.chestTimer -= dt;
-    if (this.chestTimer <= 0) {
-      this.chestTimer = rand(12, 18);
-      if (this.props.filter(p => p.type === 'chest').length < 2 && this.phase !== 'gameover') this.spawnChest();
-    }
-
     FX.update(dt, this.waterY);
     // 相机移动后同步鼠标的世界坐标（否则瞄准点会随镜头漂移）
     this.mouse.wx = this.mouse.x + this.cam.x;
@@ -327,36 +479,187 @@ const G = {
     this.hover();
   },
 
-  camera(dt) {
-    let tx = this.activePirate ? this.activePirate.pos.x - this.VW / 2 : this.worldW / 2 - this.VW / 2;
-    let ty = this.activePirate ? this.activePirate.pos.y - this.VH / 2 + 70 : 300;
-    if (this.phase === 'aim' && this.activePirate && !this.activePirate.dead) {
-      const me = this.activePirate;
-      // 瞄准时把最近的敌人一起纳入视野：只以自己为中心的话，敌人会落在屏幕外，
-      // 玩家既看不到目标，也没法点击巫毒娃娃的目标 / 目测距离。
-      let foe = null, fd = 1e9;
-      for (const q of this.pirates) {
-        if (q.dead || q.team === me.team) continue;
-        const d = Math.abs(q.pos.x - me.pos.x);
-        if (d < fd) { fd = d; foe = q; }
-      }
-      const cx = foe ? (me.pos.x + foe.pos.x) / 2 : me.pos.x;
-      tx = cx - this.VW / 2;
-      ty = me.pos.y - this.VH / 2 + 70;
+  /** 把镜头对准世界坐标（雷达点击 / Tab 切人）。instant 则当场到位。 */
+  lookAt(wx, wy, instant) {
+    const tx = clamp(wx - this.VW / 2, 0, this.worldW - this.VW);
+    const ty = clamp(wy - this.VH / 2 + 40, 0, this.worldH - this.VH);
+    this.cam.tx = tx; this.cam.ty = ty;
+    this.markManual();
+    // 瞄准阶段会锁手动镜头，不即时到位的话 lookAt 只写目标、camera() 却直接 return。
+    if (instant || this.cam.manual) { this.cam.x = tx; this.cam.y = ty; }
+  },
+
+  /** 瞄准阶段手挪镜头后锁住，避免自动跟拍把人再甩出画面。结算阶段只暂扣几秒。 */
+  markManual() {
+    if (this.phase === 'aim' || this.phase === 'turnstart') {
+      this.cam.manual = true;
+      this.cam.hold = 0;
     } else {
-      let best = null, bs = 70;
-      for (const s of this.shots) { if (s.dead) continue; const sp = s.speed; if (sp > bs) { bs = sp; best = s; } }
-      for (const p of this.pirates) { if (p.dead) continue; const sp = p.speed; if (sp > bs) { bs = sp; best = p; } }
-      if (best) { tx = best.pos.x - this.VW / 2; ty = best.pos.y - this.VH / 2 + 50; }
-      else if (this.birds.length) { tx = this.birds[0].x - this.VW / 2; ty = this.birds[0].y - this.VH / 2 + 130; }
-      else if (this.activePirate) { tx = this.activePirate.pos.x - this.VW / 2; ty = this.activePirate.pos.y - this.VH / 2 + 70; }
+      this.cam.hold = 2.8;
     }
-    if (this.waves.length) { tx = this.worldW / 2 - this.VW / 2; ty = this.waterY - this.VH / 2 + 150; }
+  },
+
+  camClamp() {
+    this.cam.x = clamp(this.cam.x, 0, this.worldW - this.VW);
+    this.cam.y = clamp(this.cam.y, 0, this.worldH - this.VH);
+  },
+
+  refreshHome(team) {
+    const fr = this.framePirates(team != null ? team : this.currentTeam);
+    this.cam.homeX = fr.tx;
+    this.cam.homeY = fr.ty;
+  },
+
+  /** 开回合用的落点：框得下就看全员，框不下就看当前队。带滞回，避免卡在阈值上来回翻。 */
+  framePirates(preferTeam) {
+    const all = this.pirates.filter(p => !p.dead);
+    if (!all.length) return { tx: this.worldW / 2 - this.VW / 2, ty: 220 };
+    const box = (list) => {
+      let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i];
+        if (p.pos.x < x0) x0 = p.pos.x; if (p.pos.x > x1) x1 = p.pos.x;
+        if (p.pos.y < y0) y0 = p.pos.y; if (p.pos.y > y1) y1 = p.pos.y;
+      }
+      return { x0, x1, y0, y1, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 };
+    };
+    const pad = 90;
+    const fits = (b, slack) =>
+      (b.x1 - b.x0 + pad * 2) < this.VW + slack && (b.y1 - b.y0 + pad * 2) < this.VH + slack;
+    const allB = box(all);
+    if (this.cam.frameAll) {
+      if (!fits(allB, 80)) this.cam.frameAll = false;
+    } else if (fits(allB, -140)) {
+      this.cam.frameAll = true;
+    }
+    const mine = all.filter(p => p.team === preferTeam);
+    const b = (this.cam.frameAll || !mine.length) ? allB : box(mine);
+    return {
+      tx: clamp(b.cx - this.VW / 2, 0, this.worldW - this.VW),
+      ty: clamp(b.cy - this.VH / 2 + 40, 0, this.worldH - this.VH)
+    };
+  },
+
+  /** 结算只粘一个目标。空投不抢。已经在跟的要跟到落地停稳，不能速度一掉就松。 */
+  pickFollow() {
+    const alive = (o) => o && !o.dead;
+    const ignore = (s) => !s || s.type === 'chest' || s.type === 'crate' || s.type === 'barrel';
+    const keepShot = (s) => {
+      if (!alive(s) || ignore(s)) return false;
+      if (s.type === 'banana' || s.chute) return true;
+      if (s.speed > 18) return true;
+      return !s.grounded();
+    };
+    const keepPirate = (p) => {
+      if (!alive(p)) return false;
+      if (p.speed > 18) return true;
+      return !p.grounded && p.speed > 8;
+    };
+    const startShot = (s) => {
+      if (!keepShot(s)) return false;
+      if (s.type === 'banana' || s.chute) return true;
+      return s.speed > 170;
+    };
+    const cur = this.cam.follow;
+    if (cur && cur.kind === 'shot' && keepShot(cur.ref)) return cur;
+    if (cur && cur.kind === 'pirate' && keepPirate(cur.ref)) return cur;
+    if (cur && cur.kind === 'bird' && alive(cur.ref) && cur.ref.bombs > 0) return cur;
+    if (cur && cur.kind === 'wave' && this.waves.length) return cur;
+
+    let best = null, bs = 170;
+    for (const s of this.shots) {
+      if (!startShot(s)) continue;
+      if (s.speed > bs) { bs = s.speed; best = { kind: 'shot', ref: s }; }
+    }
+    if (best) return best;
+    for (const p of this.pirates) {
+      if (!keepPirate(p) || p.speed < 140) continue;
+      if (!best || p.speed > bs) { bs = p.speed; best = { kind: 'pirate', ref: p }; }
+    }
+    if (best) return best;
+    for (const b of this.birds) {
+      if (alive(b) && b.bombs > 0) return { kind: 'bird', ref: b };
+    }
+    if (this.waves.length) return { kind: 'wave', ref: this.waves[0] };
+    return null;
+  },
+
+  followPoint(f) {
+    if (!f) return null;
+    if (f.kind === 'shot' || f.kind === 'pirate') {
+      return { x: f.ref.pos.x - this.VW / 2, y: f.ref.pos.y - this.VH / 2 + 50 };
+    }
+    if (f.kind === 'bird') return { x: f.ref.x - this.VW / 2, y: f.ref.y - this.VH / 2 + 130 };
+    if (f.kind === 'wave') {
+      return { x: this.worldW / 2 - this.VW / 2, y: this.waterY - this.VH / 2 + 150 };
+    }
+    return null;
+  },
+
+  decayShake(dt) {
+    if (this.cam.shake > 0) this.cam.shake = Math.max(0, this.cam.shake - dt * 46);
+  },
+
+  /** 死区 + 每帧位移上限。跟拍时死区要几乎为 0，不然人还在滑镜头已经不动了。 */
+  applyCam(tx, ty, rate, dt, maxStep, dead) {
     tx = clamp(tx, 0, this.worldW - this.VW);
     ty = clamp(ty, 0, this.worldH - this.VH);
-    this.cam.x = smooth(this.cam.x, tx, 0.0008, dt);
-    this.cam.y = smooth(this.cam.y, ty, 0.0008, dt);
-    if (this.cam.shake > 0) this.cam.shake = Math.max(0, this.cam.shake - dt * 46);
+    const jump = Math.hypot(tx - this.cam.x, ty - this.cam.y);
+    if (jump < (dead != null ? dead : 12)) return;
+    let nx = smooth(this.cam.x, tx, rate, dt);
+    let ny = smooth(this.cam.y, ty, rate, dt);
+    const dx = nx - this.cam.x, dy = ny - this.cam.y;
+    const d = Math.hypot(dx, dy);
+    if (maxStep > 0 && d > maxStep) {
+      nx = this.cam.x + dx / d * maxStep;
+      ny = this.cam.y + dy / d * maxStep;
+    }
+    this.cam.x = nx;
+    this.cam.y = ny;
+  },
+
+  camera(dt) {
+    const k = this.cam.keys;
+    const kx = (k.r ? 1 : 0) - (k.l ? 1 : 0);
+    const ky = (k.d ? 1 : 0) - (k.u ? 1 : 0);
+    if (kx || ky) {
+      this.cam.x += kx * 780 * dt;
+      this.cam.y += ky * 780 * dt;
+      this.camClamp();
+      this.markManual();
+      this.decayShake(dt);
+      return;
+    }
+    if (this.cam.panning || this.cam.radarPan) {
+      this.decayShake(dt);
+      return;
+    }
+    if (this.cam.manual && (this.phase === 'aim' || this.phase === 'turnstart')) {
+      this.decayShake(dt);
+      return;
+    }
+    if (this.cam.hold > 0) this.cam.hold -= dt;
+
+    const step = 22 * (dt / 0.016);
+    if (this.cam.hold > 0 && this.cam.tx !== undefined) {
+      this.applyCam(this.cam.tx, this.cam.ty, 0.004, dt, step);
+    } else if (this.phase === 'turnstart') {
+      const f = this.pickFollow();
+      this.cam.follow = f;
+      const pt = this.followPoint(f);
+      if (pt) this.applyCam(pt.x, pt.y, 0.008, dt, 32 * (dt / 0.016), 1);
+      else this.applyCam(this.cam.homeX, this.cam.homeY, 0.0008, dt, 40 * (dt / 0.016));
+    } else if (this.phase === 'aim') {
+      // 瞄准时停在开回合算好的 home，不再每帧追包围盒 —— 人微滑、全员/本队翻转都会抽。
+      this.applyCam(this.cam.homeX, this.cam.homeY, 0.02, dt, step);
+    } else if (this.phase === 'resolve') {
+      const f = this.pickFollow();
+      this.cam.follow = f;
+      const pt = this.followPoint(f);
+      if (pt) this.applyCam(pt.x, pt.y, 0.008, dt, 32 * (dt / 0.016), 1);
+      // 没东西可跟就停住，不要再拉回全景框。
+    }
+    this.decayShake(dt);
   },
 
   hover() {
@@ -376,7 +679,11 @@ const G = {
         const d = dist(this.mouse.wx, this.mouse.wy, p.pos.x, p.pos.y);
         if (d < vd) { vd = d; vb = p; }
       }
-      this.voodooTarget = vb;
+      // 只在真的悬停到敌人时才更新 —— 选中即锁定。
+      // 原来这里每帧无条件赋值，而发射要按住海盗反向拖拽、鼠标必然离开敌人，
+      // 于是松手瞬间目标已被清成 null：玩家永远选不到人，
+      // 只能靠 applyVoodoo 的「离落点最近」兜底，界面上那个诅咒圆环一拖就消失。
+      if (vb) this.voodooTarget = vb;
     }
   },
 
@@ -448,7 +755,7 @@ const G = {
     const w = s.propW || 38, h = s.propH || 38;
     const prop = new Prop(s.type, s.pos.x, s.pos.y, w, h);
     this.props.push(prop);
-    Phys.refreshStatics();          // 新障碍要进入地形索引，弹道预测才会绕开它
+    Phys.indexStatic(prop.body);    // 补丁进网格，别整表重建（空投落地会卡一帧）
     FX.dust(s.pos.x, s.pos.y, 8);
     SFX.bounce();
   },
@@ -498,14 +805,19 @@ const G = {
     // 既落不了地也固不了化，变成永远悬在半空的摆设）；② 挑平坦处，
     // 落在陡坡/海沟上宝箱会一路滑进海里，玩家白等一场。
     const flatness = (cx) => {
-      const gy = (x) => { for (let y = 380; y < G.waterY; y++) if (Phys.solid(x, y)) return y; return -1; };
+      const gy = (x) => {
+      const y0 = Math.max(60, G.waterY - 560);
+      for (let y = y0; y < G.waterY; y++) if (Phys.solid(x, y)) return y;
+      return -1;
+    };
       const a = gy(cx - 34), b = gy(cx), c = gy(cx + 34);
       if (a < 0 || b < 0 || c < 0) return -1;         // 有一侧是水
       return Math.max(Math.abs(a - b), Math.abs(b - c));
     };
-    let x = rand(520, this.worldW - 520), bestScore = -1;
+    const pad = (Maps.current && Maps.current.chestPad) || 420;
+    let x = rand(pad, this.worldW - pad), bestScore = -1;
     for (let i = 0; i < 20; i++) {
-      const cx = rand(520, this.worldW - 520);
+      const cx = rand(pad, this.worldW - pad);
       const fl = flatness(cx);
       if (fl < 0) continue;
       let gap = 1e9;
@@ -524,17 +836,41 @@ const G = {
     Phys.add(s.body);
     this.shots.push(s);
     SFX.horn();
-    this.banner = { text: '空投补给!', sub: '宝箱正在降落 — 让海盗去拾取', color: C.gold, life: 2.2, max: 2.2 };
+  },
+
+  chestCount() {
+    // 上限要把「空中的」宝箱也算进来：spawnChest 生成的是 Shot，落地才转 prop。
+    return this.props.filter(p => p.type === 'chest' && !p.dead).length
+         + this.shots.filter(s => !s.dead && s.type === 'chest').length;
+  },
+
+  /** 每回合结束后掷一次：命中且场上未满才生成。不按现实时间刷。 */
+  tryDropChest() {
+    if (this.phase === 'gameover') return false;
+    const ev = Maps.current && Maps.current.events;
+    const max = (ev && ev.chestMax != null) ? ev.chestMax : CHEST_MAX;
+    const p = (ev && ev.chestChance != null) ? ev.chestChance : CHEST_CHANCE;
+    if (this.chestCount() >= max) return false;
+    if (!chance(p)) return false;
+    this.spawnChest();
+    return true;
+  },
+
+  /** 当前海盗的背包。没有选中人时给空对象，避免武器栏 / 热键读到 undefined。 */
+  invOf(p) {
+    return (p && p.inventory) || {};
   },
 
   openChest(prop, pirate) {
     prop.opened = true;
     prop.dead = true;
+    Phys.unindexStatic(prop.body);
     Phys.remove(prop.body);
     SFX.chest();
     FX.sparkle(prop.pos.x, prop.pos.y, C.gold);
     const sup = Weapons.randomSupply();
-    this.inventory[pirate.team][sup.id] = (this.inventory[pirate.team][sup.id] || 0) + sup.n;
+    const inv = this.invOf(pirate);
+    inv[sup.id] = (inv[sup.id] || 0) + sup.n;
     FX.float(prop.pos.x, prop.pos.y - 40, Weapons.byId(sup.id).name + ' +' + sup.n, C.gold, 24);
     if (chance(0.4)) pirate.heal(20);
   },
@@ -569,22 +905,48 @@ const G = {
       const c = toCv(e);
       this.mouse.x = c.x; this.mouse.y = c.y;
       this.mouse.wx = c.x + this.cam.x; this.mouse.wy = c.y + this.cam.y;
-      if (this.aiming && Math.random() < 0.22) SFX.charge(this.dragVec().power);
+      if (this.cam.panning && this.cam.panFrom) {
+        this.cam.x -= (c.x - this.cam.panFrom.x);
+        this.cam.y -= (c.y - this.cam.panFrom.y);
+        this.camClamp();
+        if (Math.hypot(c.x - this.downPos.x, c.y - this.downPos.y) > 5) this.cam.didPan = true;
+        this.cam.panFrom = { x: c.x, y: c.y };
+        this.markManual();
+      } else if (this.cam.radarPan) {
+        const rh = Render.radarHit(c.x, c.y);
+        if (rh) this.lookAt(rh.wx, rh.wy, true);
+      } else if (this.aiming && Math.random() < 0.22) SFX.charge(this.dragVec().power);
       const slot = Render.slotAt(c.x, c.y);
       this.weaponTip = slot >= 0 ? Weapons.defs[slot] : null;
+      cv.style.cursor = this.cam.panning ? 'grabbing' : (Render.radarHit(c.x, c.y) ? 'pointer' : '');
     });
     cv.addEventListener('mousedown', (e) => {
       SFX.init(); SFX.resume();
-      if (this.paused) return;
+      if (this.paused || this.phase === 'mapselect') return;
       const c = toCv(e);
       this.mouse.x = c.x; this.mouse.y = c.y;
       this.mouse.wx = c.x + this.cam.x; this.mouse.wy = c.y + this.cam.y;
-      this.mouse.down = true;
       this.downPos = { x: c.x, y: c.y };
+      // 右键 / 中键拖地图。右键单击（没拖）仍走 contextmenu 取消武器，不会先 placeAt。
+      if (e.button === 1 || e.button === 2) {
+        this.cam.panning = true;
+        this.cam.didPan = false;
+        this.cam.panFrom = { x: c.x, y: c.y };
+        e.preventDefault();
+        return;
+      }
+      if (e.button !== 0) return;
+      this.mouse.down = true;
       this.onDown(c.x, c.y, e.button);
       e.preventDefault();
     });
     window.addEventListener('mouseup', (e) => {
+      if (this.cam.panning || this.cam.radarPan) {
+        this.cam.panning = false;
+        this.cam.radarPan = false;
+        this.cam.panFrom = null;
+        if (this.cam.didPan) this.markManual();
+      }
       if (!this.mouse.down) return;
       this.mouse.down = false;
       const c = toCv(e);
@@ -593,16 +955,18 @@ const G = {
     });
     cv.addEventListener('contextmenu', (e) => {
       e.preventDefault();
+      if (this.cam.didPan) { this.cam.didPan = false; return; }
       if (this.placing) { this.cancelPlacing(); return; }
       if (this.selectedWeapon) { this.selectedWeapon = null; SFX.click(); }
     });
+    cv.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
 
     /* ---- 触屏：把 touch 事件映射到同一套 onDown / onUp ----
      * 原本只监听鼠标，手机上能进游戏却完全点不动。 */
     const touchPos = (t) => ({ clientX: t.clientX, clientY: t.clientY });
     cv.addEventListener('touchstart', (e) => {
       SFX.init(); SFX.resume();
-      if (this.paused) return;
+      if (this.paused || this.phase === 'mapselect') return;
       if (!e.touches.length) return;
       const c = toCv(touchPos(e.touches[0]));
       this.mouse.x = c.x; this.mouse.y = c.y;
@@ -618,12 +982,20 @@ const G = {
       const c = toCv(touchPos(e.touches[0]));
       this.mouse.x = c.x; this.mouse.y = c.y;
       this.mouse.wx = c.x + this.cam.x; this.mouse.wy = c.y + this.cam.y;
+      if (this.cam.radarPan) {
+        const rh = Render.radarHit(c.x, c.y);
+        if (rh) this.lookAt(rh.wx, rh.wy, true);
+      }
       const slot = Render.slotAt(c.x, c.y);
       this.weaponTip = slot >= 0 ? Weapons.defs[slot] : null;
       e.preventDefault();          // 防止页面滚动 / 双指缩放
     }, { passive: false });
 
     const endTouch = (e) => {
+      if (this.cam.radarPan) {
+        this.cam.radarPan = false;
+        this.markManual();
+      }
       if (!this.mouse.down) return;
       this.mouse.down = false;
       const t = e.changedTouches && e.changedTouches[0];
@@ -636,17 +1008,97 @@ const G = {
     cv.addEventListener('touchend', endTouch, { passive: false });
     cv.addEventListener('touchcancel', endTouch, { passive: false });
     window.addEventListener('keydown', (e) => {
-      if (this.paused) return;
       const k = e.key.toLowerCase();
+      if (k === 'escape') { this.onEscape(); e.preventDefault(); return; }
+      if (this.phase === 'mapselect') {
+        if (k === 'arrowleft') { UI.cycleMap(-1); e.preventDefault(); return; }
+        if (k === 'arrowright') { UI.cycleMap(1); e.preventDefault(); return; }
+        if (k === 'enter' || k === ' ') { UI.confirmMap(); e.preventDefault(); return; }
+        return;
+      }
+      if (this.paused) return;
+      if (k === 'arrowleft' || k === 'arrowright' || k === 'arrowup' || k === 'arrowdown') {
+        if (k === 'arrowleft') this.cam.keys.l = 1;
+        if (k === 'arrowright') this.cam.keys.r = 1;
+        if (k === 'arrowup') this.cam.keys.u = 1;
+        if (k === 'arrowdown') this.cam.keys.d = 1;
+        e.preventDefault();
+        return;
+      }
+      if (k === 'tab') { this.cyclePirate(); e.preventDefault(); return; }
       const keys = '1234567890qwe';
       const idx = keys.indexOf(k);
       if (idx >= 0 && idx < Weapons.defs.length) { this.selectWeapon(Weapons.defs[idx].id); e.preventDefault(); return; }
       if (k === ' ') { this.skipTurn(); e.preventDefault(); }
-      if (k === 'escape') { if (this.placing) this.cancelPlacing(); else { this.selectedWeapon = null; this.aiming = false; } }
+    });
+    window.addEventListener('keyup', (e) => {
+      const k = e.key.toLowerCase();
+      if (k === 'arrowleft') this.cam.keys.l = 0;
+      if (k === 'arrowright') this.cam.keys.r = 0;
+      if (k === 'arrowup') this.cam.keys.u = 0;
+      if (k === 'arrowdown') this.cam.keys.d = 0;
+    });
+    window.addEventListener('blur', () => {
+      this.cam.keys = { l: 0, r: 0, u: 0, d: 0 };
     });
   },
 
+  cyclePirate() {
+    const team = this.mode === 'sp' ? 0 : this.currentTeam;
+    const alive = this.piratesOf(team).filter(p => !p.dead);
+    if (!alive.length) return;
+    const inView = (p) =>
+      p.pos.x >= this.cam.x + 50 && p.pos.x <= this.cam.x + this.VW - 50 &&
+      p.pos.y >= this.cam.y + 50 && p.pos.y <= this.cam.y + this.VH - 50;
+    const cur = (this.activePirate && !this.activePirate.dead && this.activePirate.team === team)
+      ? this.activePirate : alive[0];
+    // 当前选中的人在画面外时，先对准他，再往后切。
+    if (cur && !inView(cur)) {
+      if (this.phase === 'aim' && !this.isAITeam(this.currentTeam) && team === this.currentTeam) {
+        this.setActivePirate(cur);
+      }
+      this.lookAt(cur.pos.x, cur.pos.y, false);
+      return;
+    }
+    let i = alive.indexOf(cur);
+    i = (i + 1 + alive.length) % alive.length;
+    if (this.phase === 'aim' && !this.isAITeam(this.currentTeam) && team === this.currentTeam) {
+      if (this.setActivePirate(alive[i])) SFX.select();
+    }
+    this.lookAt(alive[i].pos.x, alive[i].pos.y, false);
+  },
+
+  /** 换人时带上他的背包。放置放到一半换人 = 这回合已经用掉。 */
+  setActivePirate(p) {
+    if (!p || p.dead || p.team !== this.currentTeam) return false;
+    if (this.activePirate === p) return true;
+    if (this.placing) {
+      if (this.exitPlacing()) { this.beginResolve(); return false; }
+    }
+    this.activePirate = p;
+    if (this.selectedWeapon && (this.invOf(p)[this.selectedWeapon] || 0) <= 0) {
+      this.selectedWeapon = null;
+      this.voodooTarget = null;
+    }
+    return true;
+  },
+
   onDown(x, y, button) {
+    const rh = Render.radarHit(x, y);
+    if (rh) {
+      this.cam.radarPan = true;
+      this.lookAt(rh.wx, rh.wy, true);
+      if (this.phase === 'aim' && !this.isAITeam(this.currentTeam)) {
+        let best = null, bd = 120;
+        for (const p of this.pirates) {
+          if (p.dead || p.team !== this.currentTeam) continue;
+          const d = dist(rh.wx, rh.wy, p.pos.x, p.pos.y);
+          if (d < bd) { bd = d; best = p; }
+        }
+        if (best && this.setActivePirate(best)) SFX.select();
+      }
+      return;
+    }
     // 香蕉手雷手动引爆
     const ban = this.shots.find(s => s.type === 'banana' && !s.dead);
     if (ban && this.phase !== 'aim') { ban.detonate(); SFX.click(); return; }
@@ -661,9 +1113,13 @@ const G = {
     }
     if (this.phase !== 'aim') return;
 
+    /* AI 回合一律不接受点击。这道闸必须在武器栏判定之前 —— 否则单人模式下玩家
+     * 能在 AI 的回合里点武器栏：放置型武器一进放置模式就扣弹药，扣的是
+     * 当前选中海盗的背包（AI 那一侧）；instant 类更直接，会替 AI 把武器放出去。 */
+    if (this.isAITeam(this.currentTeam)) return;
+
     const slot = Render.slotAt(x, y);
     if (slot >= 0) { this.selectWeapon(Weapons.defs[slot].id); return; }
-    if (this.isAITeam(this.currentTeam)) return;
 
     if (this.selectedWeapon) {
       const def = Weapons.byId(this.selectedWeapon);
@@ -671,12 +1127,20 @@ const G = {
       if (def.mode === 'place') { this.placeAt(this.mouse.wx, this.mouse.wy); return; }
       if (def.mode === 'point') {
         this.anchorTargetX = clamp(this.mouse.wx, 40, this.worldW - 40);
-        if (this.activePirate && (this.inventory[this.currentTeam][this.selectedWeapon] || 0) > 0) {
+        if (this.activePirate && (this.invOf(this.activePirate)[this.selectedWeapon] || 0) > 0) {
           this.useWeapon(this.activePirate, this.selectedWeapon, 0, -1, 1);
         }
         return;
       }
-      if (def.mode === 'instant' || def.mode === 'summon') return;
+      if (def.mode === 'summon') {
+        this.gullTargetY = clamp(this.mouse.wy, 36, this.waterY - 52);
+        if (this.activePirate && (this.invOf(this.activePirate)[this.selectedWeapon] || 0) > 0) {
+          const dirx = this.mouse.wx >= this.activePirate.pos.x ? 1 : -1;
+          this.useWeapon(this.activePirate, this.selectedWeapon, dirx, 0, 1);
+        }
+        return;
+      }
+      if (def.mode === 'instant') return;
     }
 
     let clicked = null, bd = 40;
@@ -685,7 +1149,7 @@ const G = {
       const d = dist(this.mouse.wx, this.mouse.wy, p.pos.x, p.pos.y);
       if (d < bd) { bd = d; clicked = p; }
     }
-    if (clicked) { this.activePirate = clicked; SFX.select(); }
+    if (clicked) { if (this.setActivePirate(clicked)) SFX.select(); }
     if (this.activePirate && !this.activePirate.dead) {
       this.aiming = true;
       this.aimOrigin = { x: this.activePirate.pos.x, y: this.activePirate.pos.y };
@@ -704,28 +1168,34 @@ const G = {
     Weapons.place(this, id, wx, wy, this.currentTeam);
     pl.left--;
     pl.used++;
-    if (pl.left <= 0) {
-      this.selectedWeapon = null;
-      this.placing = null;
-      this.beginResolve();
-    }
+    // 配额放完 → 结算。走 beginResolve 而不是手工置 null，
+    // 由 exitPlacing 统一判定（此时 used>0，弹药不退，符合预期）。
+    if (pl.left <= 0) this.beginResolve();
   },
 
-  /** 取消放置：一个都没放则退回弹药（不消耗回合），已经放了就结束回合 */
-  cancelPlacing() {
+  /** 退出放置模式（不碰回合流程，纯状态清理 + 退弹药）。
+   *  进入放置模式时就扣过一发弹药，所以「一个都没放」必须退回去 ——
+   *  木箱 / 炸药桶各只有 1 发，玩家选错了换个武器不该永久损失道具。
+   *  @return true  = 已经放出去过东西，回合已经用掉了，调用方必须 beginResolve
+   *          false = 一件都没放（或本来就不在放置模式），可以继续做别的事 */
+  exitPlacing() {
     const pl = this.placing;
-    if (!pl) return;
-    if (pl.used > 0) {
-      this.selectedWeapon = null; this.placing = null;
-      this.beginResolve();
-    } else {
-      if (pl.charged) {
-        const inv = this.inventory[this.currentTeam];
-        if (inv[pl.id] !== Infinity) inv[pl.id] = (inv[pl.id] || 0) + 1;      // 退还弹药
-      }
-      this.selectedWeapon = null; this.placing = null;
-      SFX.click();
+    if (!pl) return false;
+    this.placing = null;
+    this.selectedWeapon = null;
+    if (pl.used > 0) return true;                 // 已放置 → 本次使用成立，不退弹药
+    if (pl.charged) {
+      const inv = this.invOf(pl.pirate);
+      if (inv[pl.id] !== Infinity) inv[pl.id] = (inv[pl.id] || 0) + 1;
     }
+    return false;
+  },
+
+  /** 取消放置（右键 / Esc / 再点一次同武器）：已放置则结束回合，否则退回弹药 */
+  cancelPlacing() {
+    if (!this.placing) return;
+    if (this.exitPlacing()) this.beginResolve();
+    else SFX.click();
   },
 
   onUp(x, y) {
@@ -740,7 +1210,7 @@ const G = {
     if (!this.activePirate || this.activePirate.dead) return;
     if (d.power < 0.07) return;
     if (this.selectedWeapon) {
-      const inv = this.inventory[this.currentTeam];
+      const inv = this.invOf(this.activePirate);
       if ((inv[this.selectedWeapon] || 0) <= 0) { this.selectedWeapon = null; return; }
       this.useWeapon(this.activePirate, this.selectedWeapon, d.dx, d.dy, d.power);
     } else {
@@ -759,8 +1229,13 @@ const G = {
   },
 
   useWeapon(p, id, dx, dy, power) {
+    // 弹药检查在这里做最后一道兜底。正常链路（onUp / selectWeapon / AI 决策）
+    // 各自都查过了，但 useWeapon 是唯一的发射出口，少了这一句，
+    // 任何新增调用点都能在弹药为 0 时凭空变出一发（实测 12 种武器全部可白嫖）。
+    const inv0 = this.invOf(p);
+    if (inv0[id] !== Infinity && (inv0[id] || 0) <= 0) return false;
     if (!Weapons.use(this, p, id, dx, dy, power)) return false;
-    const inv = this.inventory[p.team];
+    const inv = inv0;
     if (inv[id] !== Infinity) inv[id] = Math.max(0, (inv[id] || 0) - 1);
     this.beginResolve();
     return true;
@@ -772,10 +1247,11 @@ const G = {
     this.activePirate = p;
     if (plan.anchorX !== undefined) this.anchorTargetX = plan.anchorX;
     if (plan.voodoo) this.voodooTarget = plan.voodoo;
+    if (plan.gullY !== undefined) this.gullTargetY = plan.gullY;
     if (plan.kind === 'place') {
       // 放置型：进入放置模式后连放完整个配额（木箱 ×3 / 炸药桶 ×2）
       this.selectedWeapon = plan.weapon;
-      this.placing = null;
+      this.exitPlacing();                  // 用 exitPlacing 而不是直接置 null，避免吞掉上一件的弹药
       this.selectWeapon(plan.weapon);
       if (this.placing) {
         const x = plan.x;
@@ -786,7 +1262,7 @@ const G = {
           if (!this.placing) break;
         }
       }
-      if (this.placing) { this.selectedWeapon = null; this.placing = null; this.beginResolve(); }
+      if (this.placing) this.cancelPlacing();   // 配额没放完（不该发生），走正常收尾
       return;
     }
     if (plan.kind === 'move') { p.fling(plan.dirx, plan.diry, plan.power); this.beginResolve(); }
@@ -803,26 +1279,44 @@ const G = {
   },
 
   selectWeapon(id) {
-    const inv = this.inventory[this.currentTeam];
+    if (this.phase !== 'aim' || !this.activePirate) return;
+
+    // 放置模式下点武器，必须先处理「退出 / 切换」，再查弹药。
+    // 顺序不能反：进入放置模式时弹药已经扣成 0 了，若先查弹药，
+    // 「再点一次木箱取消」会被 (inv <= 0) 拦下变成一声错误提示音，
+    // 玩家只能靠右键或 Esc 才能退出放置模式。
+    // 另外切换时必须走 exitPlacing 退弹药 —— 以前这里是直接 this.placing = null
+    // （普通武器分支）或直接覆盖 placing（换另一个放置型），扣的那一发就凭空
+    // 消失了。木箱/炸药桶各只有 1 发，「选错了换个武器」= 永久损失一件道具。
+    if (this.placing) {
+      const same = this.selectedWeapon === id;
+      // 放了一半改主意也算用掉了这次使用，回合照常结束（否则一回合能又放木箱又开炮）
+      if (this.exitPlacing()) { this.beginResolve(); return; }
+      if (same) { SFX.click(); return; }        // 再点一次同一个武器 = 单纯取消
+    }
+
+    const inv = this.invOf(this.activePirate);
     if ((inv[id] || 0) <= 0) { SFX.hit(); return; }
     const def = Weapons.byId(id);
-    if (this.phase !== 'aim' || !this.activePirate) return;
     if (def.mode === 'instant') { this.selectedWeapon = id; this.useWeapon(this.activePirate, id, 0, -1, 1); return; }
-    if (def.mode === 'summon') { this.selectedWeapon = id; this.useWeapon(this.activePirate, id, this.activePirate.facing, -0.4, 1); return; }
+    if (def.mode === 'summon') {
+      this.selectedWeapon = (this.selectedWeapon === id) ? null : id;
+      this.gullTargetY = null;
+      SFX.select();
+      return;
+    }
     // 放置型：进入放置模式，可连续点击 def.place 次
     if (def.mode === 'place') {
-      if (this.selectedWeapon === id && this.placing) { this.cancelPlacing(); return; }
       // 一次使用 = 放完整个配额，所以进入放置模式时就扣弹药。
       // 若改成「第一次放置时才扣」，扣完弹药立刻变 0，后面几次会被
       // placeAt 的弹药检查拒掉，结果只能放得出 1 个。
       if (inv[id] !== Infinity) inv[id] = Math.max(0, (inv[id] || 0) - 1);
       this.selectedWeapon = id;
-      this.placing = { id, left: def.place || 1, total: def.place || 1, used: 0, charged: true };
+      this.placing = { id, left: def.place || 1, total: def.place || 1, used: 0, charged: true, pirate: this.activePirate };
       this.aiming = false;
       SFX.select();
       return;
     }
-    this.placing = null;
     this.selectedWeapon = (this.selectedWeapon === id) ? null : id;
     SFX.select();
     if (this.selectedWeapon === 'voodoo') this.voodooTarget = null;

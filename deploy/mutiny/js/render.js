@@ -3,20 +3,62 @@
  * render.js : 场景 + HUD 绘制
  * ========================================================================= */
 const Render = {
-  WB: { w: 62, h: 62, gap: 6, y: 812 },      // 武器栏（1600x900 布局）
+  WB: { w: 62, h: 62, gap: 6, y: 812 },      // 桌面单行武器栏
   RADAR: { x: 18, y: 18, w: 252, h: 148 },
   KEYS: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'Q', 'W'],
 
-  barW() { const n = Weapons.defs.length; return n * this.WB.w + (n - 1) * this.WB.gap; },
-  barX0() { return (1600 - this.barW()) / 2; },
-  slotAt(mx, my) {
-    const y0 = this.WB.y, x0 = this.barX0(), n = Weapons.defs.length;
-    if (my < y0 || my > y0 + this.WB.h) return -1;
-    for (let i = 0; i < n; i++) {
-      const sx = x0 + i * (this.WB.w + this.WB.gap);
-      if (mx >= sx && mx <= sx + this.WB.w) return i;
+  /* 桌面一行 12 格；窄屏/触屏两行 6 格、格子加大，点选用同一套坐标。 */
+  weaponLayout() {
+    const n = Weapons.defs.length;
+    const compact = !!(G && G.compactHud && G.compactHud());
+    if (!compact) {
+      const w = this.WB.w, h = this.WB.h, gap = this.WB.gap;
+      const barW = n * w + (n - 1) * gap;
+      return { compact, cols: n, rows: 1, w, h, gap, x0: (1600 - barW) / 2, y0: this.WB.y, barW, barH: h };
     }
-    return -1;
+    /* 宽仍按触控留余量，高压到 72：旧 100×两行从 y=668 起，挡住约 1/4 战场。 */
+    const cols = 6, rows = 2, w = 210, h = 72, gap = 10;
+    const barW = cols * w + (cols - 1) * gap;
+    const barH = rows * h + (rows - 1) * gap;
+    return { compact, cols, rows, w, h, gap, x0: (1600 - barW) / 2, y0: 900 - 14 - barH, barW, barH };
+  },
+  slotRect(i, L) {
+    L = L || this.weaponLayout();
+    const col = i % L.cols, row = (i / L.cols) | 0;
+    return { x: L.x0 + col * (L.w + L.gap), y: L.y0 + row * (L.h + L.gap), w: L.w, h: L.h };
+  },
+  slotAt(mx, my) {
+    const L = this.weaponLayout();
+    if (my < L.y0 || my > L.y0 + L.barH || mx < L.x0 || mx > L.x0 + L.barW) return -1;
+    const col = Math.floor((mx - L.x0) / (L.w + L.gap));
+    const row = Math.floor((my - L.y0) / (L.h + L.gap));
+    if (col < 0 || col >= L.cols || row < 0 || row >= L.rows) return -1;
+    const sx = L.x0 + col * (L.w + L.gap);
+    const sy = L.y0 + row * (L.h + L.gap);
+    if (mx > sx + L.w || my > sy + L.h) return -1;
+    const i = row * L.cols + col;
+    return i < Weapons.defs.length ? i : -1;
+  },
+
+  /** 雷达内图到世界坐标的变换，绘制和点击共用。 */
+  radarMap() {
+    const R = this.RADAR;
+    const pad = 12;
+    const iw = R.w - pad * 2, ih = R.h - pad * 2 - 14;
+    const sc = Math.min(iw / G.worldW, ih / G.worldH);
+    const ox = R.x + pad + (iw - G.worldW * sc) / 2;
+    const oy = R.y + pad + 14 + (ih - G.worldH * sc) / 2;
+    return { R, pad, iw, ih, sc, ox, oy };
+  },
+
+  /** 点在雷达上则返回对应世界坐标，否则 null。 */
+  radarHit(mx, my) {
+    const m = this.radarMap();
+    if (mx < m.R.x || my < m.R.y || mx > m.R.x + m.R.w || my > m.R.y + m.R.h) return null;
+    return {
+      wx: clamp((mx - m.ox) / m.sc, 0, G.worldW),
+      wy: clamp((my - m.oy) / m.sc, 0, G.worldH)
+    };
   },
 
   /* ============================== 主入口 ============================== */
@@ -26,9 +68,12 @@ const Render = {
     ctx.setTransform(G.pixelScale || 1, 0, 0, G.pixelScale || 1, 0, 0);
     this.sky(ctx, G);
     if (G.phase === 'menu') { this.vignette(ctx, G); return; }
+    if (G.phase === 'mapselect') { this.mapPreview(ctx, G); return; }
 
     const sh = G.cam.shake;
-    const ox = sh > 0 ? rand(-sh, sh) : 0, oy = sh > 0 ? rand(-sh, sh) : 0;
+    // 正弦震动：每帧 rand 会像抽搐，爆炸余波也像镜头坏了。
+    const ox = sh > 0 ? Math.sin(G.time * 62) * sh : 0;
+    const oy = sh > 0 ? Math.cos(G.time * 49) * sh * 0.65 : 0;
     ctx.save();
     ctx.translate(Math.round(-G.cam.x + ox), Math.round(-G.cam.y + oy));
     this.farBg(ctx, G);
@@ -52,14 +97,50 @@ const Render = {
   },
 
   /* ============================== 天空 ============================== */
+  onMapChange() {
+    this.__skyGrad = null;
+    this.__skyFor = null;
+    this.__seaGrad = null;
+    this.__seaKey = null;
+    this._tcFor = null;
+  },
+
+  /** 选图：把整张战场缩进顶底栏之间，换图就是换整幅画。 */
+  mapPreview(ctx, G) {
+    const padT = 96, padB = 108;
+    const vw = G.VW, vh = G.VH - padT - padB;
+    const sc = Math.min(vw / G.worldW, vh / G.worldH);
+    const ox = (G.VW - G.worldW * sc) / 2;
+    const oy = padT + (vh - G.worldH * sc) / 2;
+    G.cam.x = 0;
+    G.cam.y = 0;
+    ctx.save();
+    ctx.translate(ox, oy);
+    ctx.scale(sc, sc);
+    this.farBg(ctx, G);
+    this.terrain(ctx, G);
+    this.water(ctx, G);
+    this.decor(ctx, G);
+    this.pirates(ctx, G);
+    ctx.restore();
+    this.vignette(ctx, G);
+  },
+
   sky(ctx, G) {
-    const g = ctx.createLinearGradient(0, 0, 0, G.VH);
-    g.addColorStop(0.00, C.sky1);
-    g.addColorStop(0.34, C.sky2);
-    g.addColorStop(0.62, C.sky3);
-    g.addColorStop(0.86, C.sky4);
-    g.addColorStop(1.00, '#f9dcae');
-    ctx.fillStyle = g;
+    const th = (Maps.current && Maps.current.theme) || (Maps.THEME && Maps.THEME.tropic);
+    const sid = th ? th.id : 'tropic';
+    if (!this.__skyGrad || this.__skyFor !== sid) {
+      const g = ctx.createLinearGradient(0, 0, 0, G.VH);
+      const s = (th && th.sky) || [C.sky1, C.sky2, C.sky3, C.sky4, '#f9dcae'];
+      g.addColorStop(0.00, s[0]);
+      g.addColorStop(0.34, s[1] || s[0]);
+      g.addColorStop(0.62, s[2] || s[1] || s[0]);
+      g.addColorStop(0.86, s[3] || s[2] || s[0]);
+      g.addColorStop(1.00, s[4] || s[3] || '#f9dcae');
+      this.__skyGrad = g;
+      this.__skyFor = sid;
+    }
+    ctx.fillStyle = this.__skyGrad;
     ctx.fillRect(0, 0, G.VW, G.VH);
   },
 
@@ -70,14 +151,16 @@ const Render = {
 
     // 太阳
     ctx.save();
+    const th = (Maps.current && Maps.current.theme) || {};
+    const sun = th.sun || C.sun;
     const sx = 1900 - px * 0.06, sy = 210 - py * 0.06;
     const gg = ctx.createRadialGradient(sx, sy, 10, sx, sy, 130);
-    gg.addColorStop(0, rgba(C.sun, 0.95));
-    gg.addColorStop(0.35, rgba(C.sun, 0.35));
-    gg.addColorStop(1, rgba(C.sun, 0));
+    gg.addColorStop(0, rgba(sun, 0.95));
+    gg.addColorStop(0.35, rgba(sun, 0.35));
+    gg.addColorStop(1, rgba(sun, 0));
     ctx.fillStyle = gg;
     ctx.beginPath(); ctx.arc(sx, sy, 130, 0, TAU); ctx.fill();
-    circle(ctx, sx, sy, 42); fs(ctx, C.sun, null);
+    circle(ctx, sx, sy, 42); fs(ctx, sun, null);
     ctx.restore();
 
     // 云
@@ -96,7 +179,7 @@ const Render = {
       ctx.quadraticCurveTo(x + is.w * 0.3, y - is.h, x + is.w * 0.58, y - is.h * 0.42);
       ctx.quadraticCurveTo(x + is.w * 0.78, y - is.h * 0.75, x + is.w, y);
       ctx.closePath();
-      fs(ctx, '#3f7fa8', null);
+      fs(ctx, th.far || '#3f7fa8', null);
     }
     ctx.restore();
     // 远景飞鸟
@@ -121,13 +204,40 @@ const Render = {
   },
 
   /* ============================== 地形 ============================== */
+  /* 地形是纯静态的（绘制代码里不读 G、不用随机数），却每帧重画 18 个多边形：
+   * 实测 3680 条绘制指令、占整帧指令数的 47%。预渲染到一张离屏画布，之后每帧
+   * 只是一次 drawImage。
+   * 画布按 pixelScale 放大烘焙 —— 否则高分屏上会被拉伸成一团模糊。 */
+  _tc: null, _tcFor: null, _tcScale: 0,
+
   terrain(ctx, G) {
-    for (const s of G.terrainShapes) {
-      const pts = s.pts;
-      if (s.style === 'wood') this.woodPlatform(ctx, pts, s);
-      else if (s.style === 'rock') this.rock(ctx, pts, s);
-      else this.island(ctx, pts, s);
+    const sc = Math.min(G.pixelScale || 1, 2);
+    if (this._tcFor !== G.terrainShapes || this._tcScale !== sc) this._bakeTerrain(G, sc);
+    // 按逻辑尺寸贴回：外面已经 setTransform(pixelScale)，正好把缓存放大到物理像素，
+    // 与烘焙分辨率一一对应，不会糊。
+    ctx.drawImage(this._tc, 0, 0, G.worldW, G.worldH);
+  },
+
+  /** 把全部地形块一次性画进离屏画布 */
+  _bakeTerrain(G, sc) {
+    const w = G.worldW, h = G.worldH;
+    // 上限 1600 万像素：再大移动端 Safari 会直接拒绝分配画布，只能降分辨率
+    const s = w * h * sc * sc > 16e6 ? Math.sqrt(16e6 / (w * h)) : sc;
+    let cv = this._tc;
+    if (!cv) cv = this._tc = document.createElement('canvas');
+    cv.width = Math.ceil(w * s); cv.height = Math.ceil(h * s);   // 改尺寸会重置上下文，所以下面必须重设变换
+    const c = cv.getContext('2d');
+    c.setTransform(s, 0, 0, s, 0, 0);
+    c.clearRect(0, 0, w, h);
+    for (const sh of G.terrainShapes) {
+      const pts = sh.pts;
+      if (sh.style === 'wood') this.woodPlatform(c, pts, sh);
+      else if (sh.style === 'rock') this.rock(c, pts, sh);
+      else if (sh.style === 'cliff') this.cliff(c, pts, sh);
+      else if (sh.style === 'lava') this.lava(c, pts, sh);
+      else this.island(c, pts, sh);
     }
+    this._tcFor = G.terrainShapes; this._tcScale = sc;
   },
 
   /** 为地形生成确定性装饰（草叶/沙粒/裂纹），只计算一次避免闪烁 */
@@ -247,6 +357,77 @@ const Render = {
     ctx.strokeStyle = C.ink; ctx.lineWidth = 4.5; ctx.lineJoin = 'round'; ctx.stroke();
   },
 
+  cliff(ctx, pts) {
+    poly(ctx, pts.map(p => [p.x, p.y]));
+    const y0 = Math.min(...pts.map(p => p.y));
+    const g = ctx.createLinearGradient(0, y0, 0, y0 + 520);
+    g.addColorStop(0, '#e0b87a');
+    g.addColorStop(0.28, '#c49258');
+    g.addColorStop(0.62, '#8a6238');
+    g.addColorStop(1, '#4a301c');
+    ctx.fillStyle = g; ctx.fill();
+    ctx.save(); ctx.clip();
+    ctx.fillStyle = rgba('#3b2410', 0.22);
+    for (let y = Math.floor(y0 / 22) * 22; y < y0 + 640; y += 22) ctx.fillRect(0, y, 4000, 5);
+    ctx.fillStyle = rgba('#fff0c8', 0.08);
+    for (let y = Math.floor(y0 / 22) * 22 + 11; y < y0 + 640; y += 44) ctx.fillRect(0, y, 4000, 2);
+    ctx.restore();
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const ex = b.x - a.x, ey = b.y - a.y, L = Math.hypot(ex, ey) || 1;
+      if (-ex / L < -0.5) {
+        ctx.save();
+        poly(ctx, pts.map(p => [p.x, p.y])); ctx.clip();
+        ctx.strokeStyle = '#d8a45e'; ctx.lineWidth = 16; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(a.x, a.y - 2); ctx.lineTo(b.x, b.y - 2); ctx.stroke();
+        ctx.restore();
+      }
+    }
+    poly(ctx, pts.map(p => [p.x, p.y]));
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 4.5; ctx.lineJoin = 'round'; ctx.stroke();
+  },
+
+  lava(ctx, pts) {
+    poly(ctx, pts.map(p => [p.x, p.y]));
+    const y0 = Math.min(...pts.map(p => p.y));
+    const g = ctx.createLinearGradient(0, y0, 0, y0 + 420);
+    g.addColorStop(0, '#6a3224');
+    g.addColorStop(0.35, '#3a2018');
+    g.addColorStop(1, '#1a100e');
+    ctx.fillStyle = g; ctx.fill();
+    ctx.save(); ctx.clip();
+    const seed = pts[0].x + pts[0].y;
+    ctx.strokeStyle = rgba('#ff6a2a', 0.55); ctx.lineWidth = 3; ctx.lineCap = 'round';
+    for (let i = 0; i < 10; i++) {
+      const x = pts[0].x + (Math.sin(seed + i * 4.1) * 0.5 + 0.5) * 520;
+      const y = y0 + 16 + (Math.cos(seed + i * 2.7) * 0.5 + 0.5) * 280;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + 18 + i * 7, y + 40 + (i % 3) * 22);
+      ctx.stroke();
+    }
+    ctx.fillStyle = rgba('#ff8b2a', 0.35);
+    for (let i = 0; i < 14; i++) {
+      const x = pts[0].x + (Math.sin(seed * 0.6 + i * 3.3) * 0.5 + 0.5) * 480;
+      const y = y0 + 10 + (Math.cos(seed * 0.4 + i * 5.1) * 0.5 + 0.5) * 220;
+      ctx.beginPath(); ctx.ellipse(x, y, 5, 3, 0, 0, TAU); ctx.fill();
+    }
+    ctx.restore();
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const ex = b.x - a.x, ey = b.y - a.y, L = Math.hypot(ex, ey) || 1;
+      if (-ex / L < -0.5) {
+        ctx.save();
+        poly(ctx, pts.map(p => [p.x, p.y])); ctx.clip();
+        ctx.strokeStyle = '#c45a32'; ctx.lineWidth = 10; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(a.x, a.y - 1); ctx.lineTo(b.x, b.y - 1); ctx.stroke();
+        ctx.restore();
+      }
+    }
+    poly(ctx, pts.map(p => [p.x, p.y]));
+    ctx.strokeStyle = C.ink; ctx.lineWidth = 4.5; ctx.lineJoin = 'round'; ctx.stroke();
+  },
+
   rock(ctx, pts) {
     poly(ctx, pts.map(p => [p.x, p.y]));
     const y0 = Math.min(...pts.map(p => p.y));
@@ -288,13 +469,17 @@ const Render = {
   /* ============================== 海水 ============================== */
   /** 水面竖向渐变（不随时间变化，缓存复用） */
   _seaGrad(ctx, top, bot) {
-    if (this.__seaGrad) return this.__seaGrad;
+    const th = Maps.current && Maps.current.theme;
+    const key = (th && th.id) || 'tropic';
+    if (this.__seaGrad && this.__seaKey === key) return this.__seaGrad;
+    const sea = (th && th.sea) || [C.sea4, C.sea3, C.sea2, C.sea1];
     const g = ctx.createLinearGradient(0, top, 0, bot);
-    g.addColorStop(0, rgba(C.sea4, 0.94));
-    g.addColorStop(0.18, rgba(C.sea3, 0.96));
-    g.addColorStop(0.55, rgba(C.sea2, 0.98));
-    g.addColorStop(1, rgba(C.sea1, 1));
+    g.addColorStop(0, rgba(sea[0], 0.94));
+    g.addColorStop(0.18, rgba(sea[1] || sea[0], 0.96));
+    g.addColorStop(0.55, rgba(sea[2] || sea[1] || sea[0], 0.98));
+    g.addColorStop(1, rgba(sea[3] || sea[2] || sea[0], 1));
     this.__seaGrad = g;
+    this.__seaKey = key;
     return g;
   },
 
@@ -305,7 +490,9 @@ const Render = {
     ctx.fillRect(-300, top, G.worldW + 600, bot - top);
 
     // 波浪只画可见区域（原本铺满 2500px，而屏幕只有 1600px，白算了一大截）
-    const x0 = G.cam.x - 80, x1 = G.cam.x + G.VW + 80;
+    const full = G.phase === 'mapselect';
+    const x0 = full ? -80 : G.cam.x - 80;
+    const x1 = full ? G.worldW + 80 : G.cam.x + G.VW + 80;
     for (let layer = 0; layer < 3; layer++) {
       const amp = 6 - layer * 1.4;
       const sp = 30 + layer * 18;
@@ -452,9 +639,11 @@ const Render = {
         case 'molotov': Art.molotov(ctx, x, y, s.body.angle); break;
         case 'banana': Art.banana(ctx, x, y, s.body.angle, 1.35); break;
         case 'parachute': Art.bomb(ctx, x, y, 9, s.body.angle, s.fuse, 0.95); break;
-        case 'crate': Art.crate(ctx, x, y, s.propW, s.propH); break;
-        case 'barrel': Art.barrel(ctx, x, y, s.propW, s.propH); break;
-        case 'chest': Art.chest(ctx, x, y, s.propW, s.propH, false); break;
+        case 'crate': Art.crate(ctx, x, y + (s.propH || 34) / 2, s.propW, s.propH); break;
+        case 'barrel': Art.barrel(ctx, x, y + (s.propH || 34) / 2, s.propW, s.propH); break;
+        // 美术原点是底边中心，和落地后的 Prop 一致。以前画在刚体中心，
+        // 看起来还在半空，固化后突然坐到地上，像瞬移。
+        case 'chest': Art.chest(ctx, x, y + (s.propH || 38) / 2, s.propW, s.propH, false); break;
         case 'anchor': Art.anchor(ctx, x, y, s.body.angle); break;
         case 'voodoo': Art.voodoo(ctx, x, y, s.body.angle); break;
       }
@@ -543,14 +732,33 @@ const Render = {
       { size: 15, align: 'center', color: '#fff6d0', sw: 4 });
   },
 
+  /** 选中飞鸟后：一条水平线标出即将掠过的高度。 */
+  gullAimGuide(ctx, G) {
+    const y = clamp(G.mouse.wy, 36, G.waterY - 52);
+    ctx.save();
+    ctx.setLineDash([10, 8]);
+    ctx.strokeStyle = rgba(C.gold, 0.8);
+    ctx.lineWidth = 2.5;
+    ctx.lineDashOffset = -G.time * 28;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(G.worldW, y); ctx.stroke();
+    ctx.setLineDash([]);
+    Art.gull(ctx, G.mouse.wx, y, 1, G.time * 9, 0.8);
+    text(ctx, '点击后海鸥沿此高度飞过', G.mouse.wx, y - 34,
+      { size: 16, align: 'center', color: C.gold, sw: 4 });
+    ctx.restore();
+  },
+
   /** 海鸥在当前位置投弹的落点预测
    *  海鸥匀速直线飞行，落点随位置线性变化 —— 每移动 24px 重算一次即可，
    *  中间帧复用缓存（准星半径 39px，这点误差看不出来），省掉逐帧的弹道积分。 */
   gullTarget(ctx, G, b) {
     const key = Math.round(b.x / 24);
     if (!this.__gull || this.__gull.key !== key) {
+      // 参数名必须是 radius 不是 r —— Ballistics.sim 只读 opt.radius，
+      // 写成 r 会被静默丢弃、退化成半径 0 的质点，预测会多穿过约 7px 地形才截断。
+      // （Shot 构造里那个 r: 7 是给 Phys.circle 用的，两边名字不同，别抄串了）
       const pts = Ballistics.sim(G, b.x, b.y + 12, b.vx * 0.3, 70, {
-        r: 7, frictionAir: 0.004, fuse: 4, maxT: 4
+        radius: 7, frictionAir: 0.004, fuse: 4, maxT: 4
       }).pts;
       this.__gull = { key, e: pts.length ? pts[pts.length - 1] : null };
     }
@@ -642,9 +850,11 @@ const Render = {
   },
 
   /* ============================== 瞄准 UI ============================== */
-  /** 弹道预测：统一走 Ballistics，与投掷物的真实物理保持一致 */
+  /** 弹道预测：统一走 Ballistics，与投掷物的真实物理保持一致。
+   *  返回完整的 {pts, t, ...} —— t 是截断时的飞行秒数，调用方要用它判断
+   *  这次截断落在不在出手保护期内。 */
   simulate(G, x, y, vx, vy, opt) {
-    return Ballistics.sim(G, x, y, vx, vy, opt).pts;
+    return Ballistics.sim(G, x, y, vx, vy, opt);
   },
 
   aim(ctx, G) {
@@ -654,10 +864,10 @@ const Render = {
     if (G.aiShowAim && G.aiPlan && G.aiPlan.pirate && !G.aiPlan.pirate.dead) {
       const p = G.aiPlan.pirate;
       const def = G.aiPlan.kind === 'throw' ? Weapons.byId(G.aiPlan.weapon) : null;
-      const sp = def ? def.speed * (0.36 + 0.64 * G.aiPlan.power) : (330 + G.aiPlan.power * 660);
+      const sp = def ? def.speed * (0.36 + 0.64 * G.aiPlan.power) : Pirate.flingSpeed(G.aiPlan.power);
       const o = Weapons.spawnPos(p, G.aiPlan.dirx, G.aiPlan.diry);
       const pts = this.simulate(G, o.x, o.y, G.aiPlan.dirx * sp, G.aiPlan.diry * sp,
-        Weapons.ballisticOpt(G, G.aiPlan.kind === 'throw' ? G.aiPlan.weapon : null, { maxT: 4 }));
+        Weapons.ballisticOpt(G, G.aiPlan.kind === 'throw' ? G.aiPlan.weapon : null, { maxT: 4 })).pts;
       ctx.save();
       ctx.setLineDash([9, 10]);
       ctx.strokeStyle = rgba('#ff4a1a', 0.8); ctx.lineWidth = 3;
@@ -666,6 +876,9 @@ const Render = {
       ctx.stroke(); ctx.setLineDash([]);
       if (pts.length) { circle(ctx, pts[pts.length - 1].x, pts[pts.length - 1].y, 7); fs(ctx, rgba('#ff4a1a', 0.9), null); }
       ctx.restore();
+    }
+    if (G.selectedWeapon === 'gull' && G.phase === 'aim' && !G.isAITeam(G.currentTeam)) {
+      this.gullAimGuide(ctx, G);
     }
     if (!G.aiming || !G.activePirate || G.activePirate.dead) return;
     const p = G.activePirate, d = G.dragVec();
@@ -694,17 +907,19 @@ const Render = {
     // 轨迹预测
     const wid = G.selectedWeapon;
     const def = wid ? Weapons.byId(wid) : null;
-    const sp = def ? def.speed * (0.36 + 0.64 * d.power) : (330 + d.power * 660);
+    const sp = def ? def.speed * (0.36 + 0.64 * d.power) : Pirate.flingSpeed(d.power);
     // 走位（不拿武器）时有三处与弹体不同，照搬弹体参数会让预测线比真实轨迹
     // 飞得更远、更高 —— 玩家会觉得「明明瞄准了却跳不到」：
     //   ① 起点是角色自身位置，不是弹体的出手点（spawnPos 会往前偏约 29px）
-    //   ② 角色空气阻力 0.008，弹体默认 0.004
+    //   ② 角色空气阻力低于弹体默认，必须读 body.frictionAir
     //   ③ 碰撞半径取角色半径，否则擦不到地形
     const o = def ? Weapons.spawnPos(p, d.dx, d.dy) : { x: p.pos.x, y: p.pos.y };
     const bopt = def
       ? Weapons.ballisticOpt(G, def.id, { maxT: 6 })
-      : { maxT: 6, frictionAir: p.body.frictionAir, radius: p.r };
-    const pts = this.simulate(G, o.x, o.y, d.dx * sp, d.dy * sp, bopt);
+      // slide: 角色擦到墙不会停在那儿，会贴着墙继续掉（弹体才是一撞就停）
+      : { maxT: 6, frictionAir: p.body.frictionAir, radius: p.r, slide: true };
+    const sim = this.simulate(G, o.x, o.y, d.dx * sp, d.dy * sp, bopt);
+    const pts = sim.pts;
     ctx.save();
     for (let i = 0; i < pts.length; i += 3) {
       const t = i / pts.length;
@@ -717,7 +932,13 @@ const Render = {
       ctx.globalAlpha = 0.85;
       ctx.strokeStyle = def ? C.gold : '#eafaff'; ctx.lineWidth = 2.5;
       circle(ctx, e.x, e.y, def ? 12 : 8); ctx.stroke();
-      if (def) { ctx.globalAlpha = 0.14; circle(ctx, e.x, e.y, def.radius || 90); fs(ctx, C.fire2, null); }
+      // 爆炸范围只在「这一发真的会在这里炸」时才画。
+      // 出手保护期（SHOT_ARM_T）内撞到东西不引爆：弹体会擦过去继续飞。
+      // 预测模型没模拟这段（实测改了也只修好 2/128 发、还弄坏 1 发，不划算），
+      // 但至少不能把「不会发生的爆炸」画成实心圆骗玩家 —— 那是假情报。
+      if (def && sim.t >= SHOT_ARM_T) {
+        ctx.globalAlpha = 0.14; circle(ctx, e.x, e.y, def.radius || 90); fs(ctx, C.fire2, null);
+      }
     }
     ctx.restore();
 
@@ -744,14 +965,22 @@ const Render = {
       circle(ctx, G.mouse.wx, G.mouse.wy, 13); ctx.stroke();
       ctx.restore();
     }
-    // 巫毒目标
-    if (wid === 'voodoo' && G.voodooTarget && !G.voodooTarget.dead) {
-      ctx.save();
-      ctx.strokeStyle = '#c58cf0'; ctx.lineWidth = 3.5;
-      circle(ctx, G.voodooTarget.pos.x, G.voodooTarget.pos.y, 32); ctx.stroke();
-      text(ctx, '诅咒目标', G.voodooTarget.pos.x, G.voodooTarget.pos.y - 46,
-        { size: 16, align: 'center', color: '#c58cf0', sw: 4 });
-      ctx.restore();
+    // 巫毒目标（选中即锁定，拖拽蓄力时不再丢失）
+    if (wid === 'voodoo') {
+      if (G.voodooTarget && !G.voodooTarget.dead) {
+        ctx.save();
+        ctx.strokeStyle = '#c58cf0'; ctx.lineWidth = 3.5;
+        circle(ctx, G.voodooTarget.pos.x, G.voodooTarget.pos.y, 32); ctx.stroke();
+        text(ctx, '诅咒目标', G.voodooTarget.pos.x, G.voodooTarget.pos.y - 46,
+          { size: 16, align: 'center', color: '#c58cf0', sw: 4 });
+        ctx.restore();
+      } else if (G.activePirate && !G.activePirate.dead) {
+        // 没锁定时给出提示，否则玩家根本不知道要先去悬停敌人
+        ctx.save();
+        text(ctx, '把鼠标移到敌人身上，锁定诅咒目标', G.activePirate.pos.x,
+          G.activePirate.pos.y - 78, { size: 16, align: 'center', color: '#c58cf0', sw: 4 });
+        ctx.restore();
+      }
     }
   },
 
@@ -777,13 +1006,37 @@ const Render = {
   },
 
   hud(ctx, G) {
+    this.tickHudFade(G);
     this.radar(ctx, G);
     this.teamBars(ctx, G);
+    this.tips(ctx, G);
     this.weaponBar(ctx, G);
     this.banner(ctx, G);
     this.wind(ctx, G);
-    this.tips(ctx, G);
   },
+
+  /** 操作提示和武器说明交叉淡入淡出。 */
+  tickHudFade(G) {
+    if (this.__tipA == null) this.__tipA = 0;
+    const t = G.time || 0;
+    let dt = 0.016;
+    if (this.__hudT != null) {
+      dt = t >= this.__hudT ? Math.min(0.05, t - this.__hudT) : 0.016;
+    }
+    this.__hudT = t;
+    if (G.weaponTip) {
+      this.__tipDef = G.weaponTip;
+      this.__tipMx = G.mouse.x;
+    }
+    const tgt = G.weaponTip ? 1 : 0;
+    const dur = tgt > this.__tipA ? 0.16 : 0.2;
+    if (this.__tipA < tgt) this.__tipA = Math.min(tgt, this.__tipA + dt / dur);
+    else if (this.__tipA > tgt) this.__tipA = Math.max(tgt, this.__tipA - dt / dur);
+    if (this.__tipA < 0.01) this.__tipDef = null;
+    this.__tipsA = 1 - this.__tipA;
+  },
+
+  hudEase(a) { return a * a * (3 - 2 * a); },
 
   teamBars(ctx, G) {
     const bw = 430, bh = 40, y = 20;
@@ -825,26 +1078,29 @@ const Render = {
         ctx.restore();
       }
     }
-    text(ctx, '第 ' + G.turnNo + ' 回合', 800, 44, { size: 22, align: 'center', color: '#fff6d0', sw: 6 });
+    text(ctx, '第 ' + G.turnNo + ' 回合', 800, 38, { size: 22, align: 'center', color: '#fff6d0', sw: 6 });
+    if (G.mapName) {
+      text(ctx, G.mapName, 800, 60, { size: 14, align: 'center', color: '#ffe9a8', sw: 4 });
+    }
   },
 
   radar(ctx, G) {
-    const R = this.RADAR;
+    const m = this.radarMap();
+    const R = m.R, iw = m.iw, ih = m.ih, sc = m.sc;
     this.panel(ctx, R.x, R.y, R.w, R.h, {});
-    const pad = 12;
-    const iw = R.w - pad * 2, ih = R.h - pad * 2 - 14;
-    const sc = Math.min(iw / G.worldW, ih / G.worldH);
-    const ox = R.x + pad + (iw - G.worldW * sc) / 2;
-    const oy = R.y + pad + 14 + (ih - G.worldH * sc) / 2;
-    const TX = x => ox + x * sc, TY = y => oy + y * sc;
+    const TX = x => m.ox + x * sc, TY = y => m.oy + y * sc;
     ctx.save();
-    roundRect(ctx, R.x + pad, R.y + pad + 10, iw, ih, 5); ctx.clip();
+    roundRect(ctx, R.x + m.pad, R.y + m.pad + 10, iw, ih, 5); ctx.clip();
     ctx.fillStyle = rgba(C.sky3, 0.9); ctx.fillRect(TX(0), TY(0), G.worldW * sc, G.worldH * sc);
     ctx.fillStyle = rgba(C.sea2, 0.95);
     ctx.fillRect(TX(0), TY(G.waterY), G.worldW * sc, (G.worldH - G.waterY) * sc);
     for (const s of G.terrainShapes) {
       poly(ctx, s.pts.map(p => [TX(p.x), TY(p.y)]));
-      fs(ctx, s.style === 'wood' ? C.woodMid : C.grassDark, null);
+      fs(ctx, s.style === 'wood' ? C.woodMid
+        : s.style === 'lava' ? '#8a3a28'
+        : s.style === 'cliff' ? '#8a7048'
+        : s.style === 'rock' ? C.rockDark
+        : C.grassDark, null);
     }
     // 视野框
     ctx.strokeStyle = rgba('#ffffff', 0.55); ctx.lineWidth = 1.5;
@@ -868,46 +1124,69 @@ const Render = {
   },
 
   weaponBar(ctx, G) {
-    const n = Weapons.defs.length, x0 = this.barX0(), y0 = this.WB.y;
-    this.panel(ctx, x0 - 12, y0 - 12, this.barW() + 24, this.WB.h + 24, {});
-    const inv = G.inventory[G.currentTeam];
+    const L = this.weaponLayout();
+    const n = Weapons.defs.length;
+    if (this.__wbY !== L.y0 || this.__wbH !== L.h) {
+      this.__wbGrad = {};
+      this.__wbY = L.y0;
+      this.__wbH = L.h;
+    }
+    this.panel(ctx, L.x0 - 12, L.y0 - 12, L.barW + 24, L.barH + 24, {});
+    const who = (G.isAITeam(G.currentTeam) && G.aiPlan && G.aiPlan.pirate && !G.aiPlan.pirate.dead)
+      ? G.aiPlan.pirate
+      : G.activePirate;
+    const inv = (who && who.inventory) || {};
     for (let i = 0; i < n; i++) {
       const def = Weapons.defs[i];
-      const sx = x0 + i * (this.WB.w + this.WB.gap);
+      const r = this.slotRect(i, L);
       const ammo = inv[def.id] || 0;
       const sel = G.selectedWeapon === def.id;
       const empty = ammo <= 0;
       ctx.save();
-      roundRect(ctx, sx, y0, this.WB.w, this.WB.h, 8);
-      // 三种格子样式固定，缓存渐变（原本每帧重建 12 个）
+      roundRect(ctx, r.x, r.y, r.w, r.h, 8);
       const gk = sel ? 'sel' : (empty ? 'empty' : 'norm');
       if (!this.__wbGrad) this.__wbGrad = {};
-      if (!this.__wbGrad[gk]) {
-        const g = ctx.createLinearGradient(0, y0, 0, y0 + this.WB.h);
+      const gkey = gk + ':' + r.y;
+      if (!this.__wbGrad[gkey]) {
+        const g = ctx.createLinearGradient(0, r.y, 0, r.y + r.h);
         if (sel) { g.addColorStop(0, '#ffe9a8'); g.addColorStop(1, '#e0a94a'); }
         else if (empty) { g.addColorStop(0, '#5b4a38'); g.addColorStop(1, '#3a2e20'); }
         else { g.addColorStop(0, '#eec489'); g.addColorStop(1, '#b8823f'); }
-        this.__wbGrad[gk] = g;
+        this.__wbGrad[gkey] = g;
       }
-      ctx.fillStyle = this.__wbGrad[gk]; ctx.fill();
+      ctx.fillStyle = this.__wbGrad[gkey]; ctx.fill();
       ctx.strokeStyle = sel ? '#fff6d0' : C.ink;
       ctx.lineWidth = sel ? 4.5 : 3; ctx.stroke();
       ctx.globalAlpha = empty ? 0.35 : 1;
-      this.weaponIcon(ctx, def.id, sx + this.WB.w / 2, y0 + this.WB.h / 2 + 2, 1.35);
+      this.weaponIcon(ctx, def.id, r.x + r.w / 2, r.y + r.h / 2 + 2, L.compact ? 1.7 : 1.35);
       ctx.globalAlpha = 1;
-      text(ctx, ammo === Infinity ? '∞' : String(ammo), sx + this.WB.w - 6, y0 + this.WB.h - 6,
-        { size: 15, align: 'right', color: empty ? '#8a7a6a' : '#fff6d0', sw: 4 });
-      text(ctx, this.KEYS[i] || '', sx + 6, y0 + 17, { size: 14, color: rgba('#fff6d0', 0.85), sw: 3.5 });
+      text(ctx, ammo === Infinity ? '∞' : String(ammo), r.x + r.w - 6, r.y + r.h - 6,
+        { size: L.compact ? 18 : 15, align: 'right', color: empty ? '#8a7a6a' : '#fff6d0', sw: 4 });
+      if (!L.compact) {
+        text(ctx, this.KEYS[i] || '', r.x + 6, r.y + 17, { size: 14, color: rgba('#fff6d0', 0.85), sw: 3.5 });
+      }
       ctx.restore();
     }
-    if (G.weaponTip) {
-      const def = G.weaponTip;
-      const w = 340, h = 62;
-      const bx = clamp(G.mouse.x - w / 2, 12, 1600 - w - 12), by = y0 - h - 14;
-      this.panel(ctx, bx, by, w, h, {});
-      text(ctx, def.name, bx + 16, by + 27, { size: 19, color: C.gold, sw: 4 });
-      text(ctx, def.desc, bx + 16, by + 50, { size: 15, color: '#4a2f1c', sw: 0, stroke: null });
-    }
+    this.weaponTipCard(ctx, G, L);
+  },
+
+  weaponTipCard(ctx, G, L) {
+    const a = this.hudEase(this.__tipA || 0);
+    if (a < 0.01 || !this.__tipDef) return;
+    const def = this.__tipDef;
+    const w = L.compact ? 420 : 340, h = L.compact ? 78 : 62;
+    const mx = this.__tipMx != null ? this.__tipMx : G.mouse.x;
+    const bx = clamp(mx - w / 2, 12, 1600 - w - 12);
+    const by = this.tipsY(L) - h - 12 + (1 - a) * 12;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.translate(bx + w / 2, by + h / 2);
+    ctx.scale(0.94 + 0.06 * a, 0.94 + 0.06 * a);
+    ctx.translate(-w / 2, -h / 2);
+    this.panel(ctx, 0, 0, w, h, {});
+    text(ctx, def.name, 16, L.compact ? 32 : 27, { size: L.compact ? 24 : 19, color: C.gold, sw: 4 });
+    text(ctx, def.desc, 16, L.compact ? 62 : 50, { size: L.compact ? 18 : 15, color: '#4a2f1c', sw: 0, stroke: null });
+    ctx.restore();
   },
 
   weaponIcon(ctx, id, x, y, s) {
@@ -1016,14 +1295,33 @@ const Render = {
     ctx.restore();
   },
 
+  /** 武器栏上方操作提示的基线，hover 说明要整块让到这行上面。 */
+  tipsY(L) {
+    L = L || this.weaponLayout();
+    return L.y0 - (L.compact ? 22 : 30);
+  },
+
   tips(ctx, G) {
+    const a = this.hudEase(this.__tipsA == null ? 1 : this.__tipsA);
+    if (a < 0.01) return;
+    const L = this.weaponLayout();
     ctx.save();
-    ctx.globalAlpha = 0.92;
-    const lines = G.phase === 'resolve'
-      ? (G.birds.length ? '海鸥飞行中 —— 点击屏幕投下炸弹'
-        : (G.shots.some(s => s.type === 'banana') ? '点击屏幕可提前引爆香蕉手雷' : '结算中…'))
-      : '左键按住海盗 → 反向拖拽 → 松手弹射   |   1-9/0/Q/W 选武器   |   空格 跳过   |   右键 取消';
-    text(ctx, lines, 800, 782, { size: 17, align: 'center', color: '#fff6d0', sw: 5 });
+    ctx.globalAlpha = 0.92 * a;
+    const resolve = G.phase === 'resolve'
+      ? (G.birds.length ? '海鸥飞行中 —— 点屏幕投弹'
+        : (G.shots.some(s => s.type === 'banana') ? '点屏幕可提前引爆香蕉手雷' : '结算中…'))
+      : null;
+    const who = G.activePirate && !G.activePirate.dead ? G.activePirate : null;
+    const pack = who && G.phase === 'aim' && !G.isAITeam(G.currentTeam)
+      ? (who.index + 1) + '号海盗的背包'
+      : '';
+    const lines = resolve || (L.compact
+      ? ((G.portraitHud && G.portraitHud())
+        ? '横过来更好打  ·  点雷达看人  ·  按住海盗反向拖'
+        : '点雷达看全图  ·  按住海盗反向拖  ·  点武器')
+      : ('左键按住海盗 → 反向拖拽 → 松手   |   Tab 切人看各自道具   |   Esc 暂停'
+        + (pack ? '   |   ' + pack : '')));
+    text(ctx, lines, 800, this.tipsY(L) + (1 - a) * 8, { size: L.compact ? 22 : 17, align: 'center', color: '#fff6d0', sw: 5 });
     ctx.restore();
   },
 

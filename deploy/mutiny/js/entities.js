@@ -3,6 +3,11 @@
  * entities.js : 海盗 / 投掷物 / 道具 / 火焰 / 海鸥 / 海啸
  * ========================================================================= */
 
+const PIRATE_FRICTION = 0.4;
+const PIRATE_FRICTION_STATIC = 0.7;
+const PIRATE_HOP_DAMP = 3.2;
+const PIRATE_HOP_KEEP = 0.65;
+
 /* ================================ 海盗 ================================ */
 class Pirate {
   constructor(x, y, team, index) {
@@ -20,14 +25,18 @@ class Pirate {
     this.burning = 0;
     this.stunT = 0;
     this.frictionTmp = 0;
+    this.hopping = false;
+    this.hopAirVx = 0;
     this.launchHold = null;
     this.acted = false;
+    this.inventory = {};
 
     const R = 17;
     this.r = R;
     this.body = Phys.circle(x, y, R, {
-      friction: 0.34, frictionStatic: 1.7, frictionAir: 0.008,
-      restitution: 0.02, density: 0.0022, label: 'pirate', sleepThreshold: 30
+      friction: PIRATE_FRICTION, frictionStatic: PIRATE_FRICTION_STATIC,
+      frictionAir: 0.005, restitution: 0.02, density: 0.0022,
+      label: 'pirate', sleepThreshold: 60, inertiaScale: 16
     });
     // 角色独占一个碰撞类别：投掷物在出手保护期内可临时「穿过」角色，
     // 否则大体积弹体（滚石/木箱/炸药桶）一出膛就会撞到身旁队友，弹道被打乱。
@@ -77,10 +86,16 @@ class Pirate {
     this.die('drown');
   }
 
+  static flingSpeed(power) { return FLING_BASE + power * FLING_GAIN; }
+
   fling(dx, dy, power) {
-    const sp = 330 + power * 660;
+    const sp = Pirate.flingSpeed(power);
     Phys.setVel(this.body, dx * sp, dy * sp);
     this.pose = 'fly';
+    this.hopping = true;
+    this.hopAirVx = 0;
+    this.body.friction = 0;
+    this.body.frictionStatic = 0;
     this.facing = dx > 0 ? 1 : -1;
     SFX.launch();
     FX.dust(this.pos.x, this.pos.y + this.r, 10);
@@ -98,11 +113,32 @@ class Pirate {
       lh.vy += Phys.g() * dt;
       Phys.setVel(this.body, lh.vx, lh.vy);
     }
-    // 被击飞/诅咒时临时降低摩擦，让身体能被甩出去
     if (this.frictionTmp > 0) {
       this.frictionTmp -= dt;
-      this.body.friction = 0.05; this.body.frictionStatic = 0.12;
-    } else { this.body.friction = 0.34; this.body.frictionStatic = 1.7; }
+      this.body.friction = 0.05;
+      this.body.frictionStatic = 0.12;
+    } else if (this.hopping) {
+      // 圆刚体第一次碰地会吃掉横向速度，看起来像钉住。
+      // 跳的时候关掉摩擦，落地把空中的 vx 留一截，再按指数收掉。
+      this.body.friction = 0;
+      this.body.frictionStatic = 0;
+      if (!this.grounded) {
+        this.hopAirVx = this.vel.x;
+      } else {
+        if (this.hopAirVx) {
+          const vx = this.hopAirVx * PIRATE_HOP_KEEP;
+          Phys.setVel(this.body, vx, this.vel.y);
+          this.vel.x = vx;
+          this.hopAirVx = 0;
+        } else {
+          Phys.setVel(this.body, this.vel.x * Math.exp(-PIRATE_HOP_DAMP * dt), this.vel.y);
+        }
+        if (Math.abs(this.vel.x) < 14) this.hopping = false;
+      }
+    } else {
+      this.body.friction = PIRATE_FRICTION;
+      this.body.frictionStatic = PIRATE_FRICTION_STATIC;
+    }
     if (this.burning > 0) {
       this.burning -= dt;
       if (Math.random() < 0.7) FX.flame(this.pos.x + rand(-7, 7), this.pos.y + rand(-9, 9));
@@ -112,7 +148,7 @@ class Pirate {
     const g = this.grounded;
     const sp = this.speed;
     if (this.pose === 'fly') {
-      if (g && sp < 110) { this.pose = 'roll'; this.rollT = 0.42; }
+      if (g) { this.pose = 'roll'; this.rollT = 0.42; }
     } else if (this.pose === 'roll') {
       this.rollT -= dt;
       this.rollAngle = Math.sin((1 - this.rollT / 0.42) * Math.PI) * 0.6 * this.facing;
@@ -127,6 +163,7 @@ class Pirate {
 
   settled() {
     if (this.dead) return true;
+    if (this.hopping && this.speed > 16) return false;
     if (this.body.isSleeping) return true;
     return this.speed < 34 && (this.grounded || this.pose === 'roll');
   }
@@ -146,7 +183,7 @@ class Shot {
     this.bounces = 0;
     this.maxBounces = opt.maxBounces || 0;
     this.explodeOnImpact = opt.explodeOnImpact !== false;
-    this.armT = 0.22;              // 出手保护（需飞离队友与自身，否则贴脸自爆）
+    this.armT = SHOT_ARM_T;        // 出手保护（需飞离队友与自身，否则贴脸自爆）
     this.dead = false;
     this.exploded = false;
     this.victim = opt.target || null;
@@ -324,6 +361,11 @@ class Shot {
     if (this.type === 'crate' || this.type === 'barrel' || this.type === 'chest') {
       // 停稳（着地且慢）就固化；若卡在半空不动，也给个超时兜底，
       // 否则会永远悬在那里既落不了地也固不了化。
+      // 注意：别拿 grounded() 当"踏实了"来收紧这里。实测 62 个落点，
+      // 收紧后只有 1 个变好（离地 8px→4px）、61 个完全没变化 —— 因为实际
+      // 触发固化的绝大多数是下面 2.5s 的兜底，不是这个判定。而且"箱子悬空"
+      // 基本是测量错觉：Phys.solid 只查静态体，看不見角色，站在海盗头上的
+      // 箱子会被量成"离地 33px"。别再为这个加代码了。
       if (this.speed < 32) {
         this.settleT += dt;
         if (this.grounded() && this.settleT > 0.3) { G.freezeShot(this); return; }
@@ -362,8 +404,8 @@ class Prop {
   destroy() {
     if (this.dead) return;
     this.dead = true;
+    if (typeof Phys.unindexStatic === 'function') Phys.unindexStatic(this.body);
     Phys.remove(this.body);
-    if (typeof Phys.refreshStatics === 'function') Phys.refreshStatics();
     FX.dust(this.pos.x, this.pos.y, 14);
     for (let i = 0; i < 10; i++) {
       const a = rand(0, TAU);
@@ -377,7 +419,13 @@ class Prop {
 /* ============================== 火焰区 ============================== */
 class FireZone {
   constructor(x, y, r, life) {
-    this.x = x; this.y = y; this.r = r; this.life = life; this.max = life;
+    // 兜底：life 缺省会变成 NaN，而 NaN <= 0 恒为 false，
+    // 于是火区永远不消失、每帧还照常喷 3 个粒子 —— 这是个会拖垮帧率的泄漏。
+    // r 同理：undefined 会让伤害判定恒假，火区看着在烧其实打不到人。
+    this.x = x; this.y = y;
+    this.r = (isFinite(r) && r > 0) ? r : 58;
+    this.life = (isFinite(life) && life > 0) ? life : 6;
+    this.max = this.life;
     this.tick = 0; this.dead = false;
   }
   update(dt) {
@@ -406,10 +454,12 @@ class FireZone {
 
 /* ============================== 海鸥 ============================== */
 class Seagull {
-  constructor(team, dir) {
+  constructor(team, dir, y) {
     this.team = team; this.dir = dir;
     this.x = dir > 0 ? -70 : G.worldW + 70;
-    this.y = rand(110, 190);
+    // 高度跟点击（或 AI 指定）走，不再写死在天空一条带子上。
+    const lo = 36, hi = G.waterY - 52;
+    this.y = (y != null && isFinite(y)) ? clamp(y, lo, hi) : rand(110, 190);
     this.vx = 400 * dir;               // 飞得快些，别让玩家干等
     this.bombs = 3;
     this.t = 0; this.dead = false; this.dropCd = 0; this.cryCd = 0.4;

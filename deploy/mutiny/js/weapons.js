@@ -38,19 +38,20 @@ const Weapons = {
   },
 
   defs: [
+    // ammo = 每名海盗的开局数量。强力武器开局为 0，只能从空投宝箱拿到。
     { id: 'bomb', name: '基础炸弹', ammo: Infinity, mode: 'throw', speed: 1150, desc: '标准抛物线，触地爆炸' },
-    { id: 'boulder', name: '大滚石', ammo: 3, mode: 'throw', speed: 820, desc: '顺坡碾压，高伤 + 击飞' },
-    { id: 'cluster', name: '连环炸药包', ammo: 3, mode: 'throw', speed: 1080, desc: '分裂 5 枚子弹药' },
-    { id: 'molotov', name: '燃烧瓶', ammo: 3, mode: 'throw', speed: 1020, desc: '地面持续燃烧区' },
-    { id: 'banana', name: '香蕉手雷', ammo: 3, mode: 'throw', speed: 1060, desc: '连续弹跳，点击引爆' },
-    { id: 'parachute', name: '降落伞炸弹', ammo: 2, mode: 'throw', speed: 1080, desc: '缓降飘落，点击两侧扇风' },
+    { id: 'boulder', name: '大滚石', ammo: 0, mode: 'throw', speed: 820, desc: '顺坡碾压，高伤 + 击飞' },
+    { id: 'cluster', name: '连环炸药包', ammo: 0, mode: 'throw', speed: 1080, desc: '分裂 5 枚子弹药' },
+    { id: 'molotov', name: '燃烧瓶', ammo: 0, mode: 'throw', speed: 1020, desc: '地面持续燃烧区' },
+    { id: 'banana', name: '香蕉手雷', ammo: 0, mode: 'throw', speed: 1060, desc: '连续弹跳，点击引爆' },
+    { id: 'parachute', name: '降落伞炸弹', ammo: 0, mode: 'throw', speed: 1080, desc: '缓降飘落，点击两侧扇风' },
     // place：不是投掷，而是点击地图任意处直接生成、随重力落下
-    { id: 'crate', name: '防御木箱', ammo: 1, mode: 'place', place: 3, speed: 0, desc: '点击放置 ×3，可堆叠搭桥' },
-    { id: 'barrel', name: '炸药桶', ammo: 1, mode: 'place', place: 2, speed: 0, desc: '点击放置 ×2，连锁爆炸' },
-    { id: 'gull', name: '飞鸟轰炸', ammo: 2, mode: 'summon', speed: 0, desc: '海鸥掠空，点击投 3 弹' },
-    { id: 'anchor', name: '天降船锚', ammo: 2, mode: 'point', speed: 0, desc: '指定点上方砸下巨锚' },
-    { id: 'voodoo', name: '巫毒娃娃', ammo: 2, mode: 'throw', speed: 1020, desc: '诅咒目标同步被牵引' },
-    { id: 'wave', name: '巨浪海啸', ammo: 1, mode: 'instant', speed: 0, desc: '低地势全场重创冲刷' }
+    { id: 'crate', name: '防御木箱', ammo: 0, mode: 'place', place: 3, speed: 0, desc: '点击放置 ×3，可堆叠搭桥' },
+    { id: 'barrel', name: '炸药桶', ammo: 0, mode: 'place', place: 2, speed: 0, desc: '点击放置 ×2，连锁爆炸' },
+    { id: 'gull', name: '飞鸟轰炸', ammo: 0, mode: 'summon', speed: 0, desc: '点击指定高度掠过，再点投 3 弹' },
+    { id: 'anchor', name: '天降船锚', ammo: 0, mode: 'point', speed: 0, desc: '指定点上方砸下巨锚' },
+    { id: 'voodoo', name: '巫毒娃娃', ammo: 0, mode: 'throw', speed: 1020, desc: '悬停敌人锁定，娃娃落点即牵引' },
+    { id: 'wave', name: '巨浪海啸', ammo: 0, mode: 'instant', speed: 0, desc: '低地势全场重创冲刷' }
   ],
   byId(id) { return this.defs.find(d => d.id === id); },
   startAmmo() { const a = {}; for (const d of this.defs) a[d.id] = d.ammo; return a; },
@@ -100,7 +101,7 @@ const Weapons = {
       case 'barrel':
         mk('barrel', this.SPEC.barrel); SFX.throwW(); break;
       case 'gull':
-        G.birds.push(new Seagull(p.team, dx >= 0 ? 1 : -1)); SFX.seagull(); break;
+        G.birds.push(new Seagull(p.team, dx >= 0 ? 1 : -1, G.gullTargetY)); SFX.seagull(); break;
       case 'anchor': {
         const tx = clamp(G.anchorTargetX !== null ? G.anchorTargetX : p.pos.x + dx * 220, 40, G.worldW - 40);
         const s = new Shot('anchor', tx, -90, Object.assign({}, this.SPEC.anchor, { team: p.team, owner: p }));
@@ -108,22 +109,24 @@ const Weapons = {
         Phys.add(s.body); G.shots.push(s);
         SFX.anchor(); break;
       }
-      case 'voodoo': {
-        const v = mk('voodoo', Object.assign({}, this.SPEC.voodoo, { target: G.voodooTarget }));
-        v.throwDir = { x: dx, y: dy }; v.throwPower = power;
+      case 'voodoo':
+        // 诅咒位移走 applyVoodoo 的「出手点 → 落点」实际位移，不记录抛掷参数
+        mk('voodoo', Object.assign({}, this.SPEC.voodoo, { target: G.voodooTarget }));
         SFX.voodoo(); break;
-      }
       case 'wave':
         G.waves.push(new TidalWave(p.team)); break;
     }
     return true;
   },
 
-  /** 放置型道具：在指定 x 的上方生成，随重力自然落下（不是投掷） */
-  /** 放置型道具：就在玩家点击的位置出现，然后随重力自然落下（不是从天上掉下来） */
+  /** 放置型道具：就在点击的位置出现，然后随重力自然落下（不是投掷，也不是从天上掉） */
   place(G, id, x, y, team) {
     const spec = this.SPEC[id];
     if (!spec) return null;
+    // clamp 对 NaN 无效（Math.min/Math.max 遇 NaN 一律返回 NaN），
+    // 脏坐标会一路带进刚体位置，整个物理世界随之被污染成 NaN。这里先兜住。
+    if (!isFinite(x)) x = G.worldW / 2;
+    if (!isFinite(y)) y = G.waterY - 300;
     const px = clamp(x, 30, G.worldW - 30);
     let py = clamp(y, -30, G.worldH - 60);
     // 点在地形内部时向上找空位，否则会卡在山体里
