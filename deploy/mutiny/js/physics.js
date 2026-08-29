@@ -110,6 +110,19 @@ const Phys = {
     return b;
   },
 
+  staticCircle(x, y, r, opt = {}) {
+    const b = Bodies.circle(x, y, r, {
+      isStatic: true,
+      friction: opt.friction !== undefined ? opt.friction : 0.85,
+      frictionStatic: 0.9,
+      restitution: opt.restitution !== undefined ? opt.restitution : 0.05,
+      angle: opt.angle || 0,
+      label: opt.label || 'prop'
+    });
+    b.gameData = opt.gameData || null;
+    return b;
+  },
+
   circle(x, y, r, opt = {}) {
     const b = Bodies.circle(x, y, r, {
       friction: opt.friction !== undefined ? opt.friction : 0.5,
@@ -317,6 +330,9 @@ const Phys = {
   setVel(body, vx, vy) {
     MBody.setVelocity(body, { x: vx / 60, y: vy / 60 });
     Sleeping.set(body, false);
+  },
+  setAngVel(body, w) {
+    MBody.setAngularVelocity(body, w);
   },
   getVel(body) {
     return { x: body.velocity.x * 60, y: body.velocity.y * 60 };

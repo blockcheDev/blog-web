@@ -9,6 +9,7 @@ const UI = {
     this.el.menu = document.getElementById('menu');
     this.el.over = document.getElementById('gameover');
     this.el.pause = document.getElementById('pause');
+    this.el.pauseSub = document.getElementById('pause-sub');
     this.el.mapselect = document.getElementById('mapselect');
     this.el.help = document.getElementById('help');
     this.el.hudBtn = document.getElementById('btn-hud-menu');
@@ -105,6 +106,7 @@ const UI = {
     if (this.el.mapselect) this.el.mapselect.classList.add('hidden');
   },
   showMenu() {
+    G.resetDevMode();
     G.phase = 'menu'; G.paused = true;
     if (!this.el.overlay) return;
     this.el.overlay.classList.remove('hidden');
@@ -138,6 +140,13 @@ const UI = {
     this.hideSheets();
     this.el.pause.classList.remove('hidden');
     this.showHudBtn(false);
+    this.syncPauseCopy();
+  },
+  syncPauseCopy() {
+    if (!this.el.pauseSub) return;
+    this.el.pauseSub.textContent = G.devMode
+      ? '开发者已开启 — 己方武器无限'
+      : '继续打，或返回主菜单重开';
   },
   hidePause() {
     if (!this.el.pause) return;

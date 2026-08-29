@@ -544,17 +544,23 @@ const Render = {
   props(ctx, G) {
     for (const pr of G.props) {
       if (pr.dead) continue;
+      const sy = pr.r ? pr.pos.y + pr.r : pr.pos.y + 1;
       ctx.save();
       ctx.globalAlpha = 0.24;
-      ellipse(ctx, pr.pos.x, pr.pos.y + 1, pr.w * 0.52, pr.w * 0.17); fs(ctx, '#0d1420', null);
+      ellipse(ctx, pr.pos.x, sy, pr.w * 0.52, pr.w * 0.17); fs(ctx, '#0d1420', null);
       ctx.restore();
       if (pr.type === 'crate') Art.crate(ctx, pr.pos.x, pr.pos.y, pr.w, pr.h);
       else if (pr.type === 'barrel') Art.barrel(ctx, pr.pos.x, pr.pos.y, pr.w, pr.h);
+      else if (pr.type === 'boulder') Art.boulder(ctx, pr.pos.x, pr.pos.y, pr.r, pr.angle);
+      else if (pr.type === 'anchor') Art.anchor(ctx, pr.pos.x, pr.pos.y, pr.angle, pr.r);
       else Art.chest(ctx, pr.pos.x, pr.pos.y, pr.w, pr.h, pr.opened);
       if (pr.flash > 0) {
         ctx.save(); ctx.globalAlpha = pr.flash * 3;
-        roundRect(ctx, pr.pos.x - pr.w / 2, pr.pos.y - pr.h, pr.w, pr.h, 4);
-        fs(ctx, rgba('#ffffff', 0.6), null);
+        if (pr.r) { circle(ctx, pr.pos.x, pr.pos.y, pr.r); fs(ctx, rgba('#ffffff', 0.55), null); }
+        else {
+          roundRect(ctx, pr.pos.x - pr.w / 2, pr.pos.y - pr.h, pr.w, pr.h, 4);
+          fs(ctx, rgba('#ffffff', 0.6), null);
+        }
         ctx.restore();
       }
     }
@@ -608,6 +614,10 @@ const Render = {
         roundRect(ctx, bx, by, w * f, h, 2);
         fs(ctx, f > 0.5 ? '#5ddc5d' : (f > 0.25 ? C.gold : '#ee5340'), null);
       }
+      if (G.hoppedThisTurn && p === G.hopPirate && G.phase === 'aim' && !G.isAITeam(G.currentTeam)) {
+        text(ctx, '还可攻击', p.pos.x, p.pos.y - (showBar ? 96 : 82),
+          { size: 13, align: 'center', color: C.gold, sw: 4 });
+      }
       if (p.burning > 0) {
         ctx.save(); ctx.globalAlpha = 0.5;
         ctx.strokeStyle = C.fire2; ctx.lineWidth = 2.5;
@@ -635,7 +645,7 @@ const Render = {
         case 'bomblet': Art.bomb(ctx, x, y, 7, s.body.angle, s.fuse, 0.75); break;
         case 'gullbomb': Art.bomb(ctx, x, y, 8, s.body.angle, s.fuse, 0.85); break;
         case 'cluster': Art.cluster(ctx, x, y, s.body.angle); break;
-        case 'boulder': Art.boulder(ctx, x, y, 18, s.body.angle); break;
+        case 'boulder': Art.boulder(ctx, x, y, s.r, s.body.angle); break;
         case 'molotov': Art.molotov(ctx, x, y, s.body.angle); break;
         case 'banana': Art.banana(ctx, x, y, s.body.angle, 1.35); break;
         case 'parachute': Art.bomb(ctx, x, y, 9, s.body.angle, s.fuse, 0.95); break;
@@ -644,7 +654,7 @@ const Render = {
         // 美术原点是底边中心，和落地后的 Prop 一致。以前画在刚体中心，
         // 看起来还在半空，固化后突然坐到地上，像瞬移。
         case 'chest': Art.chest(ctx, x, y + (s.propH || 38) / 2, s.propW, s.propH, false); break;
-        case 'anchor': Art.anchor(ctx, x, y, s.body.angle); break;
+        case 'anchor': Art.anchor(ctx, x, y, s.body.angle, s.r); break;
         case 'voodoo': Art.voodoo(ctx, x, y, s.body.angle); break;
       }
     }
@@ -686,10 +696,11 @@ const Render = {
   birds(ctx, G) {
     for (const b of G.birds) {
       Art.gull(ctx, b.x, b.y, b.dir, b.t * 9, 1);
-      text(ctx, '×' + b.bombs, b.x, b.y - 30, { size: 15, align: 'center', color: C.gold, sw: 4 });
+      text(ctx, '×' + b.left, b.x, b.y - 28,
+        { size: 18, align: 'center', color: b.left > 0 ? C.gold : '#9aa4b0', sw: 4 });
       // 投弹落点预测：海鸥高度与顶层平台重叠，不看落点的话炸弹会砸在平台上，
       // 玩家完全是在碰运气。画出「现在投弹会落在哪」，让空袭变成可控操作。
-      if (b.bombs > 0 && G.phase !== 'aim') this.gullTarget(ctx, G, b);
+      if (G.phase !== 'aim' && b.left > 0) this.gullTarget(ctx, G, b);
     }
   },
 
@@ -865,7 +876,7 @@ const Render = {
       const p = G.aiPlan.pirate;
       const def = G.aiPlan.kind === 'throw' ? Weapons.byId(G.aiPlan.weapon) : null;
       const sp = def ? def.speed * (0.36 + 0.64 * G.aiPlan.power) : Pirate.flingSpeed(G.aiPlan.power);
-      const o = Weapons.spawnPos(p, G.aiPlan.dirx, G.aiPlan.diry);
+      const o = Weapons.spawnPos(p, G.aiPlan.dirx, G.aiPlan.diry, def && Weapons.SPEC[def.id] && Weapons.SPEC[def.id].r);
       const pts = this.simulate(G, o.x, o.y, G.aiPlan.dirx * sp, G.aiPlan.diry * sp,
         Weapons.ballisticOpt(G, G.aiPlan.kind === 'throw' ? G.aiPlan.weapon : null, { maxT: 4 })).pts;
       ctx.save();
@@ -913,7 +924,8 @@ const Render = {
     //   ① 起点是角色自身位置，不是弹体的出手点（spawnPos 会往前偏约 29px）
     //   ② 角色空气阻力低于弹体默认，必须读 body.frictionAir
     //   ③ 碰撞半径取角色半径，否则擦不到地形
-    const o = def ? Weapons.spawnPos(p, d.dx, d.dy) : { x: p.pos.x, y: p.pos.y };
+    const specR = wid && Weapons.SPEC[wid] && Weapons.SPEC[wid].r;
+    const o = def ? Weapons.spawnPos(p, d.dx, d.dy, specR) : { x: p.pos.x, y: p.pos.y };
     const bopt = def
       ? Weapons.ballisticOpt(G, def.id, { maxT: 6 })
       // slide: 角色擦到墙不会停在那儿，会贴着墙继续掉（弹体才是一撞就停）
@@ -1242,8 +1254,7 @@ const Render = {
         Art.gull(ctx, 0, 2, 1, 0.5, 0.62);
         break;
       case 'anchor':
-        Art.anchor(ctx, 0, 0, 0);
-        ctx.scale(0.85, 0.85);
+        Art.anchor(ctx, 0, 2, 0, 18);
         break;
       case 'voodoo':
         Art.voodoo(ctx, 0, 2, 0);
@@ -1308,19 +1319,27 @@ const Render = {
     ctx.save();
     ctx.globalAlpha = 0.92 * a;
     const resolve = G.phase === 'resolve'
-      ? (G.birds.length ? '海鸥飞行中 —— 点屏幕投弹'
+      ? (G.birds.length
+        ? ((G.birds.find(b => !b.dead && !b.wild && b.left <= 0)
+          ? '海鸥弹药用尽，飞出屏幕后结束'
+          : '海鸥飞行中 —— 点屏幕投弹'))
         : (G.shots.some(s => s.type === 'banana') ? '点屏幕可提前引爆香蕉手雷' : '结算中…'))
       : null;
     const who = G.activePirate && !G.activePirate.dead ? G.activePirate : null;
     const pack = who && G.phase === 'aim' && !G.isAITeam(G.currentTeam)
       ? (who.index + 1) + '号海盗的背包'
       : '';
-    const lines = resolve || (L.compact
-      ? ((G.portraitHud && G.portraitHud())
-        ? '横过来更好打  ·  点雷达看人  ·  按住海盗反向拖'
-        : '点雷达看全图  ·  按住海盗反向拖  ·  点武器')
-      : ('左键按住海盗 → 反向拖拽 → 松手   |   Tab 切人看各自道具   |   Esc 暂停'
-        + (pack ? '   |   ' + pack : '')));
+    const hopped = G.phase === 'aim' && G.hoppedThisTurn && !G.isAITeam(G.currentTeam);
+    const lines = resolve || (hopped
+      ? (L.compact
+        ? '跳完了 · 选武器打一枪 · 空格结束回合'
+        : '跳完了：选武器打一枪（不能换人、不能再跳）   |   空格结束回合')
+      : (L.compact
+        ? ((G.portraitHud && G.portraitHud())
+          ? '横过来更好打  ·  点雷达看人  ·  按住海盗反向拖'
+          : '点雷达看全图  ·  按住海盗反向拖  ·  点武器')
+        : ('左键按住海盗 → 反向拖拽 → 松手   |   Tab 切人看各自道具   |   Esc 暂停'
+          + (pack ? '   |   ' + pack : ''))));
     text(ctx, lines, 800, this.tipsY(L) + (1 - a) * 8, { size: L.compact ? 22 : 17, align: 'center', color: '#fff6d0', sw: 5 });
     ctx.restore();
   },

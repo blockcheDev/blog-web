@@ -1,5 +1,5 @@
 'use strict';
-/* 碰撞类别：角色独占一位，供投掷物的出手保护期临时屏蔽 */
+/* 碰撞类别：双方角色各占一位，出手保护期只屏蔽己方，避免贴脸穿敌 */
 /* 降落伞参数：entities.js(真实刚体) 与 ballistics.js(弹道预测) 共用，必须保持一致 */
 const CHUTE_DELAY = 0.75;     // 投出后多久开始开伞(秒)
 const CHUTE_OPEN = 0.5;       // 伞完全张开所需时间(秒)
@@ -7,7 +7,7 @@ const CHUTE_AIR = 0.105;      // 目标空气阻力
 const CHUTE_MAX_VY = 105;     // 最大下落速度（越小滞空越久，玩家才有时间扇风引导）
 const CHUTE_MAX_VX = 230;     // 最大水平速度（太小会让伞几乎垂直起落，够不着目标）
 const FAN_ACCEL = 620;        // 扇风水平加速度(px/s²)：需能明显改变伞的落点，又不能一吹就飞出屏
-/* 出手保护期：投掷物出手后这段时间内撞到任何东西都不引爆（用于飞离队友与自己）。
+/* 出手保护期：投掷物出手后这段时间穿过己方与自己，避免贴脸自爆；敌方照常碰撞。
  * entities.js(真实判定) 与 render.js(预测线) 共用 —— 预测线若在保护期内就被
  * 擦碰截断，那个落点是不会爆炸的，此时绝不能画出爆炸范围，否则是假情报。 */
 const SHOT_ARM_T = 0.22;
@@ -27,8 +27,16 @@ const FLING_BASE = 400;
 const FLING_GAIN = 860;      // 满蓄力 1260，方便跳上当前地图的高层平台
 const CHEST_CHANCE = 0.55;   // 每回合结束后的空投概率（不是计时刷）
 const CHEST_MAX = 2;         // 场上宝箱上限（含尚未落地的）
-const CAT_PIRATE = 0x0002;
+const CAT_TEAM0 = 0x0002;
+const CAT_TEAM1 = 0x0004;
+const CAT_PIRATE = CAT_TEAM0 | CAT_TEAM1;
 const MASK_NO_PIRATE = 0xFFFFFFFF ^ CAT_PIRATE;
+/** 出手保护：只穿过己方（含自己），敌方照常碰撞，避免贴脸弹体穿模 */
+function maskIgnoreTeam(team) {
+  if (team === 0) return 0xFFFFFFFF ^ CAT_TEAM0;
+  if (team === 1) return 0xFFFFFFFF ^ CAT_TEAM1;
+  return MASK_NO_PIRATE;
+}
 /* =========================================================================
  * core.js : 常量 / 调色板 / 数学工具
  * ========================================================================= */

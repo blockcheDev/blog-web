@@ -370,9 +370,11 @@ const Art = {
     ctx.restore();
   },
 
-  anchor(ctx, x, y, ang) {
+  /** r 是碰撞半径。钩底路径在本地 y=22，按 r/22 缩放，钩子坐在圆底上。 */
+  anchor(ctx, x, y, ang, r = 16) {
+    const s = (r || 16) / 22;
     ctx.save();
-    ctx.translate(x, y); ctx.rotate(ang);
+    ctx.translate(x, y); ctx.rotate(ang || 0); ctx.scale(s, s);
     ctx.strokeStyle = C.ink; ctx.lineWidth = 9; ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.moveTo(0, -14); ctx.lineTo(0, 14);

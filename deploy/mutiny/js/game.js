@@ -33,6 +33,11 @@ const G = {
   overReason: 'wipe',               // wipe = 打光对手 / timeout = 回合用尽按血量判
   paused: true,
   anchorTargetX: null, voodooTarget: null, gullTargetY: null,
+  hoppedThisTurn: false,            // 本回合已经跳过一次（每回合最多一跳）
+  hopPirate: null,                  // 跳完的那名海盗：落地后只能由他再攻击
+  resolveKind: null,                // hop = 跳跃结算后回到瞄准；其余结算结束回合
+  devMode: false,                   // 单人暂停口令：己方武器无限，仅本局
+  pauseCheat: { buf: '', at: 0 },
 
   /* ============================== 初始化 ============================== */
   init() {
@@ -100,13 +105,65 @@ const G = {
     this.paused = true;
     this.aiming = false;
     this.fan = null;
+    this.clearPauseCheat();
     UI.showPause();
   },
 
   resumeGame() {
     if (!this.inMatch() || this.phase === 'menu') return;
     this.paused = false;
+    this.clearPauseCheat();
     UI.hidePause();
+  },
+
+  clearPauseCheat() {
+    this.pauseCheat.buf = '';
+    this.pauseCheat.at = 0;
+  },
+
+  resetDevMode() {
+    this.devMode = false;
+    this.clearPauseCheat();
+  },
+
+  /** 暂停界面听口令。表里加一行就能接新作弊，不要在瞄准阶段再挂键盘。 */
+  PAUSE_CHEATS: {
+    anonchan() { G.grantDevLoadout(); }
+  },
+
+  notePauseCheat(e) {
+    if (!this.inMatch() || this.mode !== 'sp') return;
+    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+    const now = performance.now();
+    if (now - this.pauseCheat.at > 2000) this.pauseCheat.buf = '';
+    this.pauseCheat.at = now;
+    if (e.key === 'Backspace') {
+      this.pauseCheat.buf = this.pauseCheat.buf.slice(0, -1);
+      return;
+    }
+    if (e.key.length !== 1) return;
+    const ch = e.key.toLowerCase();
+    if (ch < 'a' || ch > 'z') return;
+    this.pauseCheat.buf = (this.pauseCheat.buf + ch).slice(-32);
+    const codes = Object.keys(this.PAUSE_CHEATS);
+    for (let i = 0; i < codes.length; i++) {
+      const code = codes[i];
+      if (this.pauseCheat.buf.endsWith(code)) {
+        this.pauseCheat.buf = '';
+        this.PAUSE_CHEATS[code]();
+        return;
+      }
+    }
+  },
+
+  grantDevLoadout() {
+    this.devMode = true;
+    for (const p of this.piratesOf(0)) {
+      if (!p.inventory) p.inventory = {};
+      for (const d of Weapons.defs) p.inventory[d.id] = Infinity;
+    }
+    UI.syncPauseCopy();
+    SFX.chest();
   },
 
   /* Esc：先消放置 / 武器，再暂停；暂停里再按一次是继续，回菜单要点按钮。 */
@@ -144,6 +201,9 @@ const G = {
     this.aiming = false;
     this.fan = null;
     this.placing = null;
+    this.hoppedThisTurn = false;
+    this.hopPirate = null;
+    this.resolveKind = null;
     this.banner = null;
     this.cam.shake = 0;
     this.cam.x = 0;
@@ -181,6 +241,7 @@ const G = {
   newGame(mode) {
     SFX.init(); SFX.resume();
     this.mode = mode || this.pendingMode || 'sp';
+    this.resetDevMode();
     this.loadWorld(Maps.selectedId);
     this.turnNo = 1; this.winner = -1; this.overReason = 'wipe';
     this.pendingOver = 0; this.pendingWinner = -1;
@@ -227,11 +288,14 @@ const G = {
     this.aiming = false;
     this.fan = null;
     this.placing = null;
+    this.hoppedThisTurn = false;
+    this.hopPirate = null;
+    this.resolveKind = null;
     const alive = this.piratesOf(team).filter(p => !p.dead);
     this.activePirate = alive.length ? alive[0] : null;
     this.banner = {
       text: TEAM[team].name + ' 回合',
-      sub: this.isAITeam(team) ? '电脑正在计算弹道…' : '点选海盗查看他的道具，反向拖拽蓄力或选用武器',
+      sub: this.isAITeam(team) ? '电脑正在计算弹道…' : '点选一名海盗：直接攻击则结束回合，先跳落地后还能再打一枪',
       color: TEAM[team].band, life: 1.4, max: 1.4
     };
     SFX.turn(team);
@@ -289,7 +353,7 @@ const G = {
     }
   },
 
-  /** 结算结束：世界事件演完就回到本回合瞄准，否则切下一家。 */
+  /** 结算结束：世界事件演完就回到本回合瞄准；跳跃落地后给同一名海盗补一枪；否则切下一家。 */
   finishResolve() {
     if (this.eventResolve) {
       this.eventResolve = false;
@@ -310,7 +374,52 @@ const G = {
       }
       return;
     }
+    if (this.resolveKind === 'hop') {
+      this.continueAfterHop();
+      return;
+    }
     this.endTurn();
+  },
+
+  /** 跳完落地：没死就回到瞄准，锁住这名海盗再打一枪；已死或分出胜负则结束回合。 */
+  continueAfterHop() {
+    this.resolveKind = null;
+    const a0 = this.piratesOf(0).filter(p => !p.dead).length;
+    const a1 = this.piratesOf(1).filter(p => !p.dead).length;
+    if (a0 === 0 || a1 === 0) { this.endTurn(); return; }
+    const p = this.hopPirate;
+    if (!p || p.dead) { this.endTurn(); return; }
+    this.hoppedThisTurn = true;
+    this.activePirate = p;
+    this.selectedWeapon = null;
+    this.voodooTarget = null;
+    this.gullTargetY = null;
+    this.aiming = false;
+    this.fan = null;
+    this.placing = null;
+    this.phase = 'aim';
+    this.cam.follow = null;
+    this.cam.manual = false;
+    this.cam.hold = 0;
+    this.cam.homeX = clamp(p.pos.x - this.VW / 2, 0, this.worldW - this.VW);
+    this.cam.homeY = clamp(p.pos.y - this.VH / 2 + 40, 0, this.worldH - this.VH);
+    this.banner = {
+      text: '还可以打一枪',
+      sub: this.isAITeam(this.currentTeam) ? '电脑正在瞄准…' : '只能用刚跳完的这名海盗攻击，用完武器后结束回合',
+      color: TEAM[this.currentTeam].band, life: 1.6, max: 1.6
+    };
+    if (this.isAITeam(this.currentTeam)) {
+      this.aiPlan = AI.plan(this, this.currentTeam, { pirate: p, noMove: true });
+      this.aiPlanPending = false;
+      this.aiShowAim = false;
+      this.aiTimer = this.aiPlan ? 1.2 : 0;
+      if (!this.aiPlan) this.endTurn();
+    }
+  },
+
+  /** 本回合已跳过：不能再换人，也不能再跳。 */
+  pirateLocked() {
+    return !!(this.hoppedThisTurn && this.hopPirate && !this.hopPirate.dead);
   },
 
   gameOver(winner, info) {
@@ -324,17 +433,29 @@ const G = {
     UI.showGameOver(winner, this.mode, info);
   },
 
-  beginResolve() {
+  beginResolve(kind) {
     // 兜底：任何绕过 cancelPlacing 直接结算的路径（跳过回合 / 外部调用）都必须
     // 先退掉放置模式。placing 残留到下一回合的话，下回合第一次点地图会被当成
     // 「继续放置」，凭空多生成一个道具。exitPlacing 内部不会再调 beginResolve。
     this.exitPlacing();
+    this.resolveKind = kind || 'action';
     this.phase = 'resolve';
     this.resolveT = 0; this.settleHold = 0;
     this.selectedWeapon = null; this.aiming = false; this.voodooTarget = null; this.fan = null;
     this.cam.manual = false;
     this.cam.follow = null;
     this.cam.hold = 0;
+  },
+
+  /** 发起本回合唯一一次跳跃。失败（已跳过 / 人没了）返回 false。 */
+  startHop(p, dx, dy, power) {
+    if (!p || p.dead || this.hoppedThisTurn) return false;
+    this.activePirate = p;
+    this.hopPirate = p;
+    this.hoppedThisTurn = true;
+    p.fling(dx, dy, power);
+    this.beginResolve('hop');
+    return true;
   },
 
   allSettled() {
@@ -346,8 +467,8 @@ const G = {
       return false;
     }
     for (const p of this.pirates) if (!p.dead && !p.settled()) return false;
-    // 海鸥：还有未投的炸弹才阻塞（投完后它自己加速离场，不必等它飞出屏幕）
-    for (const b of this.birds) if (!b.dead && b.bombs > 0) return false;
+    // 海鸥：飞过期间都能点，必须等它飞出屏幕，否则回合会提前切走
+    for (const b of this.birds) if (!b.dead) return false;
     for (const w of this.waves) if (!w.dead) return false;
     if (this.pending.length) return false;
     return true;
@@ -381,7 +502,10 @@ const G = {
         this.settleHold += dt;
         if (this.settleHold > 0.45) this.finishResolve();
       } else this.settleHold = 0;
-      if (this.resolveT > 13) this.finishResolve();
+      if (this.resolveT > 13) {
+        const rolling = this.shots.some(s => !s.dead && s.type === 'boulder' && s.speed > 36);
+        if (!rolling || this.resolveT > 26) this.finishResolve();
+      }
     }
 
     // AI 行动
@@ -391,8 +515,10 @@ const G = {
         if (this.aiTimer < 0.9) this.aiShowAim = true;
         if (this.aiTimer <= 0) { const pl = this.aiPlan; this.aiPlan = null; this.aiShowAim = false; this.executePlan(pl); }
       } else {
-        const pl = AI.plan(this, this.currentTeam);
-        /* plan 只在「某一方全灭」时返回 null，那种局面本来该由 gameOver 收尾。
+        const pl = this.pirateLocked()
+          ? AI.plan(this, this.currentTeam, { pirate: this.hopPirate, noMove: true })
+          : AI.plan(this, this.currentTeam);
+        /* plan 只在「某一方全灭」或「跳完后没有可打的武器」时返回 null。
          * 不加兜底的话 aiPlan 会一直是 null，下一帧再算一次 —— 每次约 64ms，
          * 等于把游戏卡死在 AI 回合。这里宁可结束回合，让上层流程去判胜负。 */
         if (pl) { this.aiPlan = pl; this.aiTimer = 1.5; }
@@ -457,7 +583,7 @@ const G = {
       const bd = this.birds[i];
       bd.update(dt);
       // AI 操控的海鸥：飞到敌人上方自动投弹（否则白白掠过还拖慢节奏）
-      if (!bd.dead && bd.bombs > 0 && (this.isAITeam(bd.team) || bd.wild)) {
+      if (!bd.dead && (this.isAITeam(bd.team) || bd.wild)) {
         const foes = (bd.wild ? this.pirates : this.piratesOf(1 - bd.team)).filter(p => !p.dead);
         const t = foes.reduce((best, f) => {
           const d = Math.abs(f.pos.x - bd.x);
@@ -465,7 +591,7 @@ const G = {
         }, null);
         // 命中提前量：炸弹下落需要时间，提前一点投
         if (t && Math.abs(t.f.pos.x - (bd.x + bd.vx * 0.62)) < 26) bd.dropBomb();
-        else if (t && t.f.pos.x < bd.x - 30 && bd.bombs > 0 && bd.t > 2.4) bd.dropBomb();
+        else if (t && t.f.pos.x < bd.x - 30 && bd.t > 2.4) bd.dropBomb();
       }
       if (bd.dead) this.birds.splice(i, 1);
     }
@@ -563,7 +689,7 @@ const G = {
     const cur = this.cam.follow;
     if (cur && cur.kind === 'shot' && keepShot(cur.ref)) return cur;
     if (cur && cur.kind === 'pirate' && keepPirate(cur.ref)) return cur;
-    if (cur && cur.kind === 'bird' && alive(cur.ref) && cur.ref.bombs > 0) return cur;
+    if (cur && cur.kind === 'bird' && alive(cur.ref)) return cur;
     if (cur && cur.kind === 'wave' && this.waves.length) return cur;
 
     let best = null, bs = 170;
@@ -578,7 +704,7 @@ const G = {
     }
     if (best) return best;
     for (const b of this.birds) {
-      if (alive(b) && b.bombs > 0) return { kind: 'bird', ref: b };
+      if (alive(b)) return { kind: 'bird', ref: b };
     }
     if (this.waves.length) return { kind: 'wave', ref: this.waves[0] };
     return null;
@@ -668,6 +794,7 @@ const G = {
     let best = null, bd = 34;
     for (const p of this.pirates) {
       if (p.dead || p.team !== this.currentTeam) continue;
+      if (this.pirateLocked() && p !== this.hopPirate) continue;
       const d = dist(this.mouse.wx, this.mouse.wy, p.pos.x, p.pos.y);
       if (d < bd) { bd = d; best = p; }
     }
@@ -708,6 +835,7 @@ const G = {
     }
     for (const s of this.shots) {
       if (s.dead) continue;
+      if (s.type === 'anchor' && s.smashed) continue;
       const d = dist(s.pos.x, s.pos.y, x, y);
       if (d < radius + s.r) {
         const f = clamp(1 - d / (radius + s.r), 0.22, 1);
@@ -720,12 +848,13 @@ const G = {
     }
     for (const pr of this.props) {
       if (pr.dead) continue;
+      const reach = radius + (pr.r || 30);
       const d = dist(pr.pos.x, pr.pos.y, x, y);
-      if (d >= radius + 30) continue;
+      if (d >= reach) continue;
       // 炸药桶被爆炸波及就立刻连锁引爆。若只按血量扣，普通炸弹打不掉它 26 点血，
       // 连锁效果等于不存在。
       if (pr.type === 'barrel') pr.destroy();
-      else pr.damage(dmg * clamp(1 - d / (radius + 30), 0.22, 1) * 1.35);
+      else pr.damage(dmg * clamp(1 - d / reach, 0.22, 1) * 1.35);
     }
     if (y > this.waterY - 40) { FX.splash(x, this.waterY, 1.1); SFX.splash(); }
   },
@@ -751,12 +880,21 @@ const G = {
     if (s.frozen) return;
     s.frozen = true;
     s.dead = true;
-    Phys.remove(s.body);
-    const w = s.propW || 38, h = s.propH || 38;
-    const prop = new Prop(s.type, s.pos.x, s.pos.y, w, h);
+    const x = s.pos.x, y = s.pos.y;
+    const ang = s.body ? s.body.angle : 0;
+    const r = s.r;
+    if (s.body) Phys.remove(s.body);
+    let prop;
+    if (s.type === 'boulder') {
+      prop = new Prop('boulder', x, y, 0, 0, { r: r || 38, angle: ang });
+    } else if (s.type === 'anchor') {
+      prop = new Prop('anchor', x, y + 2, 0, 0, { r: r || 36, angle: 0 });
+    } else {
+      prop = new Prop(s.type, x, y, s.propW || 38, s.propH || 38);
+    }
     this.props.push(prop);
     Phys.indexStatic(prop.body);    // 补丁进网格，别整表重建（空投落地会卡一帧）
-    FX.dust(s.pos.x, s.pos.y, 8);
+    FX.dust(prop.pos.x, prop.pos.y, 8);
     SFX.bounce();
   },
 
@@ -1016,7 +1154,10 @@ const G = {
         if (k === 'enter' || k === ' ') { UI.confirmMap(); e.preventDefault(); return; }
         return;
       }
-      if (this.paused) return;
+      if (this.paused) {
+        if (this.inMatch()) this.notePauseCheat(e);
+        return;
+      }
       if (k === 'arrowleft' || k === 'arrowright' || k === 'arrowup' || k === 'arrowdown') {
         if (k === 'arrowleft') this.cam.keys.l = 1;
         if (k === 'arrowright') this.cam.keys.r = 1;
@@ -1045,6 +1186,10 @@ const G = {
 
   cyclePirate() {
     const team = this.mode === 'sp' ? 0 : this.currentTeam;
+    if (this.phase === 'aim' && team === this.currentTeam && this.pirateLocked()) {
+      this.lookAt(this.hopPirate.pos.x, this.hopPirate.pos.y, false);
+      return;
+    }
     const alive = this.piratesOf(team).filter(p => !p.dead);
     if (!alive.length) return;
     const inView = (p) =>
@@ -1072,8 +1217,9 @@ const G = {
   setActivePirate(p) {
     if (!p || p.dead || p.team !== this.currentTeam) return false;
     if (this.activePirate === p) return true;
+    if (this.pirateLocked() && p !== this.hopPirate) return false;
     if (this.placing) {
-      if (this.exitPlacing()) { this.beginResolve(); return false; }
+      if (this.exitPlacing()) { this.beginResolve('attack'); return false; }
     }
     this.activePirate = p;
     if (this.selectedWeapon && (this.invOf(p)[this.selectedWeapon] || 0) <= 0) {
@@ -1096,6 +1242,7 @@ const G = {
           if (d < bd) { bd = d; best = p; }
         }
         if (best && this.setActivePirate(best)) SFX.select();
+        else if (best && this.pirateLocked() && best !== this.hopPirate) SFX.hit();
       }
       return;
     }
@@ -1103,7 +1250,10 @@ const G = {
     const ban = this.shots.find(s => s.type === 'banana' && !s.dead);
     if (ban && this.phase !== 'aim') { ban.detonate(); SFX.click(); return; }
     // 海鸥投弹
-    if (this.birds.length && this.phase !== 'aim') { if (this.birds[0].dropBomb()) return; }
+    if (this.birds.length && this.phase !== 'aim') {
+      const bird = this.birds.find(b => !b.dead && !b.wild);
+      if (bird && bird.queueBomb()) return;
+    }
     // 降落伞扇风：按住炸弹的某一侧，风从该侧吹来把炸弹推向反方向。
     // 点哪一侧 = 在哪一侧扇风，所以推力方向与点击侧相反。
     const chute = this.shots.find(s => s.type === 'parachute' && !s.dead && s.chute);
@@ -1149,7 +1299,14 @@ const G = {
       const d = dist(this.mouse.wx, this.mouse.wy, p.pos.x, p.pos.y);
       if (d < bd) { bd = d; clicked = p; }
     }
-    if (clicked) { if (this.setActivePirate(clicked)) SFX.select(); }
+    if (clicked) {
+      if (this.setActivePirate(clicked)) SFX.select();
+      else if (this.pirateLocked() && clicked !== this.hopPirate) {
+        SFX.hit();
+        FX.float(clicked.pos.x, clicked.pos.y - 60, '只能用刚跳完的海盗攻击', '#fff6d0', 20);
+        return;
+      }
+    }
     if (this.activePirate && !this.activePirate.dead) {
       this.aiming = true;
       this.aimOrigin = { x: this.activePirate.pos.x, y: this.activePirate.pos.y };
@@ -1170,7 +1327,7 @@ const G = {
     pl.used++;
     // 配额放完 → 结算。走 beginResolve 而不是手工置 null，
     // 由 exitPlacing 统一判定（此时 used>0，弹药不退，符合预期）。
-    if (pl.left <= 0) this.beginResolve();
+    if (pl.left <= 0) this.beginResolve('attack');
   },
 
   /** 退出放置模式（不碰回合流程，纯状态清理 + 退弹药）。
@@ -1194,7 +1351,7 @@ const G = {
   /** 取消放置（右键 / Esc / 再点一次同武器）：已放置则结束回合，否则退回弹药 */
   cancelPlacing() {
     if (!this.placing) return;
-    if (this.exitPlacing()) this.beginResolve();
+    if (this.exitPlacing()) this.beginResolve('attack');
     else SFX.click();
   },
 
@@ -1213,9 +1370,11 @@ const G = {
       const inv = this.invOf(this.activePirate);
       if ((inv[this.selectedWeapon] || 0) <= 0) { this.selectedWeapon = null; return; }
       this.useWeapon(this.activePirate, this.selectedWeapon, d.dx, d.dy, d.power);
+    } else if (this.hoppedThisTurn) {
+      SFX.hit();
+      FX.float(this.activePirate.pos.x, this.activePirate.pos.y - 60, '这回合已经跳过了，选武器攻击', '#fff6d0', 20);
     } else {
-      this.activePirate.fling(d.dx, d.dy, d.power);
-      this.beginResolve();
+      this.startHop(this.activePirate, d.dx, d.dy, d.power);
     }
   },
 
@@ -1237,13 +1396,14 @@ const G = {
     if (!Weapons.use(this, p, id, dx, dy, power)) return false;
     const inv = inv0;
     if (inv[id] !== Infinity) inv[id] = Math.max(0, (inv[id] || 0) - 1);
-    this.beginResolve();
+    this.beginResolve('attack');
     return true;
   },
 
   executePlan(plan) {
     const p = plan.pirate;
     if (!p || p.dead) { this.endTurn(); return; }
+    if (this.pirateLocked() && p !== this.hopPirate) { this.endTurn(); return; }
     this.activePirate = p;
     if (plan.anchorX !== undefined) this.anchorTargetX = plan.anchorX;
     if (plan.voodoo) this.voodooTarget = plan.voodoo;
@@ -1265,9 +1425,10 @@ const G = {
       if (this.placing) this.cancelPlacing();   // 配额没放完（不该发生），走正常收尾
       return;
     }
-    if (plan.kind === 'move') { p.fling(plan.dirx, plan.diry, plan.power); this.beginResolve(); }
-    else if (!this.useWeapon(p, plan.weapon, plan.dirx, plan.diry, plan.power)) {
-      p.fling(plan.dirx, plan.diry, plan.power); this.beginResolve();
+    if (plan.kind === 'move') {
+      if (!this.startHop(p, plan.dirx, plan.diry, plan.power)) this.endTurn();
+    } else if (!this.useWeapon(p, plan.weapon, plan.dirx, plan.diry, plan.power)) {
+      if (!this.startHop(p, plan.dirx, plan.diry, plan.power)) this.endTurn();
     }
   },
 
@@ -1275,7 +1436,7 @@ const G = {
     if (this.phase !== 'aim' && this.phase !== 'turnstart') return;
     if (this.isAITeam(this.currentTeam)) return;
     if (this.activePirate) FX.float(this.activePirate.pos.x, this.activePirate.pos.y - 60, '跳过回合', '#fff', 22);
-    this.beginResolve();
+    this.beginResolve('skip');
   },
 
   selectWeapon(id) {
@@ -1291,7 +1452,7 @@ const G = {
     if (this.placing) {
       const same = this.selectedWeapon === id;
       // 放了一半改主意也算用掉了这次使用，回合照常结束（否则一回合能又放木箱又开炮）
-      if (this.exitPlacing()) { this.beginResolve(); return; }
+      if (this.exitPlacing()) { this.beginResolve('attack'); return; }
       if (same) { SFX.click(); return; }        // 再点一次同一个武器 = 单纯取消
     }
 

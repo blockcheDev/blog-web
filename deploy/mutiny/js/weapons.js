@@ -7,7 +7,11 @@ const Weapons = {
    * 避免「预测用的参数」和「真实生成的参数」两处不一致导致玩家瞄准落空。 */
   SPEC: {
     bomb: { r: 9, fuse: 2.8, dmg: 34, radius: 92, force: 560, restitution: 0.24 },
-    boulder: { r: 17, fuse: 7.5, dmg: 36, restitution: 0.1, friction: 0.2, density: 0.006, frictionAir: 0.002 },
+    boulder: {
+      r: 38, fuse: 24, dmg: 40, restitution: 0.05,
+      friction: 0.08, frictionStatic: 0.02, density: 0.0075,
+      frictionAir: 0.0005, sleepThreshold: 120
+    },
     cluster: { r: 10, fuse: 2.2, dmg: 22, radius: 78, force: 400, restitution: 0.3 },
     molotov: { r: 8, fuse: 3.4, restitution: 0.05 },
     // 弹性/弹跳次数下调：0.72 会让香蕉即使正中目标也一路弹飞出去
@@ -17,7 +21,7 @@ const Weapons = {
     crate: { propW: 38, propH: 38, fuse: 30, restitution: 0.04, friction: 0.85 },
     barrel: { propW: 34, propH: 42, fuse: 30, dmg: 58, radius: 150, force: 880, restitution: 0.05, friction: 0.8 },
     voodoo: { r: 9, fuse: 3.6, dmg: 10, restitution: 0.2 },
-    anchor: { r: 14, fuse: 6, dmg: 46, radius: 104, force: 470, restitution: 0.02, density: 0.02, frictionAir: 0.001, rolling: false, vy: 240, gs: 1.5 }
+    anchor: { r: 36, fuse: 6, dmg: 46, radius: 118, force: 470, restitution: 0.02, density: 0.02, frictionAir: 0.001, rolling: false, vy: 240, gs: 1.5 }
   },
 
   /** 供 Ballistics 使用的弹道参数（与 SPEC 同源） */
@@ -40,7 +44,7 @@ const Weapons = {
   defs: [
     // ammo = 每名海盗的开局数量。强力武器开局为 0，只能从空投宝箱拿到。
     { id: 'bomb', name: '基础炸弹', ammo: Infinity, mode: 'throw', speed: 1150, desc: '标准抛物线，触地爆炸' },
-    { id: 'boulder', name: '大滚石', ammo: 0, mode: 'throw', speed: 820, desc: '顺坡碾压，高伤 + 击飞' },
+    { id: 'boulder', name: '大滚石', ammo: 0, mode: 'throw', speed: 820, desc: '落地持续前滚，停下后留在场上' },
     { id: 'cluster', name: '连环炸药包', ammo: 0, mode: 'throw', speed: 1080, desc: '分裂 5 枚子弹药' },
     { id: 'molotov', name: '燃烧瓶', ammo: 0, mode: 'throw', speed: 1020, desc: '地面持续燃烧区' },
     { id: 'banana', name: '香蕉手雷', ammo: 0, mode: 'throw', speed: 1060, desc: '连续弹跳，点击引爆' },
@@ -48,8 +52,8 @@ const Weapons = {
     // place：不是投掷，而是点击地图任意处直接生成、随重力落下
     { id: 'crate', name: '防御木箱', ammo: 0, mode: 'place', place: 3, speed: 0, desc: '点击放置 ×3，可堆叠搭桥' },
     { id: 'barrel', name: '炸药桶', ammo: 0, mode: 'place', place: 2, speed: 0, desc: '点击放置 ×2，连锁爆炸' },
-    { id: 'gull', name: '飞鸟轰炸', ammo: 0, mode: 'summon', speed: 0, desc: '点击指定高度掠过，再点投 3 弹' },
-    { id: 'anchor', name: '天降船锚', ammo: 0, mode: 'point', speed: 0, desc: '指定点上方砸下巨锚' },
+    { id: 'gull', name: '飞鸟轰炸', ammo: 0, mode: 'summon', speed: 0, desc: '点击指定高度掠过，飞过时连点投弹，每只 5 颗' },
+    { id: 'anchor', name: '天降船锚', ammo: 0, mode: 'point', speed: 0, desc: '指定点砸下，留下锚当障碍' },
     { id: 'voodoo', name: '巫毒娃娃', ammo: 0, mode: 'throw', speed: 1020, desc: '悬停敌人锁定，娃娃落点即牵引' },
     { id: 'wave', name: '巨浪海啸', ammo: 0, mode: 'instant', speed: 0, desc: '低地势全场重创冲刷' }
   ],
@@ -62,10 +66,11 @@ const Weapons = {
   },
 
   /** 出手点（统一供弹道解算与实际投掷使用） */
-  spawnPos(p, dx, dy) {
+  spawnPos(p, dx, dy, shotR) {
     let ox = p.pos.x + dx * (p.r + 12);
     let oy = p.pos.y - 14 + dy * (p.r + 12);
-    for (let i = 0; i < 8 && Phys.solid(ox, oy); i++) oy -= 9;
+    const blocked = (x, y) => shotR ? Phys.circleSolid(x, y, shotR) : Phys.solid(x, y);
+    for (let i = 0; i < 12 && blocked(ox, oy); i++) oy -= 9;
     return { x: ox, y: oy };
   },
 
@@ -73,7 +78,8 @@ const Weapons = {
     const def = this.byId(id);
     if (!def) return false;
     const speed = def.speed * (0.36 + 0.64 * power);
-    const sp = this.spawnPos(p, dx, dy);
+    const specR = (this.SPEC[id] && this.SPEC[id].r) || 0;
+    const sp = this.spawnPos(p, dx, dy, specR);
     const mk = (type, opt) => {
       opt.team = p.team; opt.owner = p;
       opt.vx = dx * speed; opt.vy = dy * speed;

@@ -41,8 +41,9 @@ const AI = {
     const ddx = target.x - shooter.pos.x, ddy = target.y - shooter.pos.y;
     const dl = Math.hypot(ddx, ddy) || 1;
     // 走位时起点是角色自身；投掷才是弹体出手点
+    const specR = weaponId && Weapons.SPEC[weaponId] && Weapons.SPEC[weaponId].r;
     const o = weaponId
-      ? Weapons.spawnPos(shooter, ddx / dl, ddy / dl)
+      ? Weapons.spawnPos(shooter, ddx / dl, ddy / dl, specR)
       : { x: shooter.pos.x, y: shooter.pos.y };
 
     // 走位要用角色自身的空气阻力与半径，否则解算出的落点和实际不一致
@@ -93,7 +94,7 @@ const AI = {
   _blastSpec(id) {
     const s = Weapons.SPEC[id] || {};
     if (id === 'molotov') return { radius: 64, dmg: 28 };
-    if (id === 'boulder') return { radius: 28, dmg: s.dmg || 36 };
+    if (id === 'boulder') return { radius: (s.r || 38) + 12, dmg: s.dmg || 40 };
     if (id === 'voodoo') return { radius: 22, dmg: 10 };
     return { radius: s.radius || 0, dmg: (s.dmg || 0) + (id === 'cluster' ? 18 : 0) };
   },
@@ -150,10 +151,16 @@ const AI = {
     return best;
   },
 
-  plan(G, team) {
-    const mine = G.pirates.filter(p => p.team === team && !p.dead);
+  plan(G, team, opts) {
+    opts = opts || {};
+    let mine = G.pirates.filter(p => p.team === team && !p.dead);
     const foes = G.pirates.filter(p => p.team !== team && !p.dead);
     if (!mine.length || !foes.length) return null;
+    if (opts.pirate) {
+      if (opts.pirate.dead || opts.pirate.team !== team) return null;
+      mine = mine.filter(p => p === opts.pirate);
+      if (!mine.length) return null;
+    }
     const has = (p, id) => ((p.inventory && p.inventory[id]) || 0) > 0;
     const holders = (id) => mine.filter(p => has(p, id));
     const cand = [];
@@ -299,22 +306,25 @@ const AI = {
     }
 
     /* 6. 走位：朝战术价值最高的人靠（残血 / 扎堆 / 临海），不是离自己最近的。
-     *    仍要求这一跳真的拉近，否则残局会互相挪远永远打不完。 */
-    const focus = this.focusFoe(G, foes);
-    for (const sh of mine) {
-      const nd = Math.abs(focus.pos.x - sh.pos.x);
-      const sgn = Math.sign(focus.pos.x - sh.pos.x) || 1;
-      for (const off of [110, 170, 240]) {
-        const tgt = { x: focus.pos.x - sgn * off, y: focus.pos.y - 12 };
-        const sol = this.search(G, sh, tgt, pw => Pirate.flingSpeed(pw), null);
-        if (!sol || sol.res.water) continue;
-        const landX = sol.res.land ? sol.res.land.x : sh.pos.x;
-        const gain = nd - Math.abs(focus.pos.x - landX);
-        if (gain < 20) continue;
-        cand.push({
-          score: 62 + Math.min(gain, 320) * 0.22 + rand(0, 8),
-          kind: 'move', pirate: sh, dirx: sol.dirx, diry: sol.diry, power: sol.power
-        });
+     *    仍要求这一跳真的拉近，否则残局会互相挪远永远打不完。
+     *    跳完后的补枪阶段禁止再跳（每回合最多一跳）。 */
+    if (!opts.noMove) {
+      const focus = this.focusFoe(G, foes);
+      for (const sh of mine) {
+        const nd = Math.abs(focus.pos.x - sh.pos.x);
+        const sgn = Math.sign(focus.pos.x - sh.pos.x) || 1;
+        for (const off of [110, 170, 240]) {
+          const tgt = { x: focus.pos.x - sgn * off, y: focus.pos.y - 12 };
+          const sol = this.search(G, sh, tgt, pw => Pirate.flingSpeed(pw), null);
+          if (!sol || sol.res.water) continue;
+          const landX = sol.res.land ? sol.res.land.x : sh.pos.x;
+          const gain = nd - Math.abs(focus.pos.x - landX);
+          if (gain < 20) continue;
+          cand.push({
+            score: 62 + Math.min(gain, 320) * 0.22 + rand(0, 8),
+            kind: 'move', pirate: sh, dirx: sol.dirx, diry: sol.diry, power: sol.power
+          });
+        }
       }
     }
 
@@ -355,6 +365,7 @@ const AI = {
     }
 
     if (!cand.length) {
+      if (opts.noMove) return null;
       const p = pick(mine);
       return { kind: 'move', pirate: p, dirx: pick([-1, 1]) * rand(0.3, 0.8), diry: -rand(0.4, 0.9), power: rand(0.3, 0.6) };
     }
